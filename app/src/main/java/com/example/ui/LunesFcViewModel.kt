@@ -3,7 +3,7 @@ package com.example.ui
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.LunesFcRepository
+import com.example.data.LocalLunesFcRepository
 import com.example.domain.TeamGenerator
 import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
@@ -12,7 +12,6 @@ import com.example.model.MatchAttendee
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
 import com.example.model.UiState
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,8 +27,8 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LunesFcViewModel(
-    private val repository: LunesFcRepository,
-    val currentUserId: String,
+    private val repository: LocalLunesFcRepository = LocalLunesFcRepository(),
+    val currentUserId: String = "local-player-1",
 ) : ViewModel() {
 
     private val _selectedConvocatoriaId = MutableStateFlow<String?>(null)
@@ -44,7 +43,8 @@ class LunesFcViewModel(
     val profileState: StateFlow<UiState<PlayerProfile?>> = repository.observePlayerProfile(currentUserId)
         .map<PlayerProfile?, UiState<PlayerProfile?>> { UiState.Success(it) }
         .catch { error ->
-            emit(unwrapFirestoreError(error, "No se pudo cargar tu perfil"))
+            if (error is CancellationException) throw error
+            emit(unwrapError(error, "No se pudo cargar tu perfil"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -55,7 +55,8 @@ class LunesFcViewModel(
     val clubsState: StateFlow<UiState<List<FootballClub>>> = repository.observeMyClubs(currentUserId)
         .map<List<FootballClub>, UiState<List<FootballClub>>> { UiState.Success(it) }
         .catch { error ->
-            emit(unwrapFirestoreError(error, "No se pudo cargar tu peña"))
+            if (error is CancellationException) throw error
+            emit(unwrapError(error, "No se pudo cargar tu peña"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -72,7 +73,8 @@ class LunesFcViewModel(
             UiState.Success(list)
         }
         .catch { error ->
-            emit(unwrapFirestoreError(error, "No se pudieron cargar las convocatorias"))
+            if (error is CancellationException) throw error
+            emit(unwrapError(error, "No se pudieron cargar las convocatorias"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -88,7 +90,8 @@ class LunesFcViewModel(
                 repository.observeAttendees(convId, currentUserId)
                     .map<List<MatchAttendee>, UiState<List<MatchAttendee>>> { UiState.Success(it) }
                     .catch { error ->
-                        emit(unwrapFirestoreError(error, "No se pudo cargar la lista de asistentes"))
+                        if (error is CancellationException) throw error
+                        emit(unwrapError(error, "No se pudo cargar la lista de asistentes"))
                     }
             }
         }
@@ -98,14 +101,9 @@ class LunesFcViewModel(
             initialValue = UiState.Loading
         )
 
-    private fun <T> unwrapFirestoreError(error: Throwable, fallback: String): UiState<T> {
-        val firestoreError = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val rootError = firestoreError ?: error
-        Log.w(TAG, "Stream error: $fallback", rootError)
-        return UiState.Error(rootError.localizedMessage ?: fallback)
+    private fun <T> unwrapError(error: Throwable, fallback: String): UiState<T> {
+        Log.w(TAG, "Stream error: $fallback", error)
+        return UiState.Error(error.localizedMessage ?: fallback)
     }
 
     fun selectConvocatoria(convocatoriaId: String?) {
@@ -124,7 +122,7 @@ class LunesFcViewModel(
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.savePlayerProfile(displayName, positions, notificationsEnabled)
+            val result = repository.savePlayerProfile(currentUserId, displayName, positions, notificationsEnabled)
             _isBusy.value = false
             result.onSuccess {
                 _actionMessage.value = "Perfil guardado"
@@ -138,7 +136,7 @@ class LunesFcViewModel(
     fun createClub(name: String, onCreated: (FootballClub) -> Unit = {}) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.createClub(name)
+            val result = repository.createClub(currentUserId, name)
             _isBusy.value = false
             result.onSuccess { club ->
                 _actionMessage.value = "Peña creada. Código: ${club.inviteCode}"
@@ -152,7 +150,7 @@ class LunesFcViewModel(
     fun joinClub(code: String, onJoined: (FootballClub) -> Unit = {}) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.joinClubByCode(code)
+            val result = repository.joinClubByCode(currentUserId, code)
             _isBusy.value = false
             result.onSuccess { club ->
                 _actionMessage.value = "Te has unido a ${club.name}"
@@ -173,7 +171,7 @@ class LunesFcViewModel(
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.createConvocatoria(club, title, location, matchDateEpochMs, minPlayers)
+            val result = repository.createConvocatoria(currentUserId, club, title, location, matchDateEpochMs, minPlayers)
             _isBusy.value = false
             result.onSuccess { id ->
                 _selectedConvocatoriaId.value = id
@@ -188,7 +186,7 @@ class LunesFcViewModel(
     fun confirmAttendance(convocatoria: Convocatoria, profile: PlayerProfile, confirming: Boolean) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.setMyAttendance(convocatoria, profile, confirming)
+            val result = repository.setMyAttendance(currentUserId, convocatoria, profile, confirming)
             _isBusy.value = false
             result.onSuccess {
                 _actionMessage.value = if (confirming) {
@@ -210,7 +208,7 @@ class LunesFcViewModel(
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.addManualSubstitute(convocatoria, name, position)
+            val result = repository.addManualSubstitute(currentUserId, convocatoria, name, position)
             _isBusy.value = false
             result.onSuccess {
                 _actionMessage.value = "$name añadido como suplente (${position.code})"
@@ -246,6 +244,32 @@ class LunesFcViewModel(
                     _actionMessage.value = "¡Equipos sorteados aleatoriamente por posición!"
                 }.onFailure { err ->
                     _actionMessage.value = err.localizedMessage ?: "Error al guardar los equipos"
+                }
+            } catch (e: IllegalArgumentException) {
+                _actionMessage.value = e.message
+            }
+        }
+    }
+
+    fun markCompleted(convocatoriaId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.markConvocatoriaCompleted(convocatoriaId)
+            _isBusy.value = false
+            result.onSuccess {
+                _actionMessage.value = "Partido cerrado como finalizado"
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "Error al cerrar el partido"
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "LunesFcVM"
+        const val STOP_TIMEOUT_MILLIS = 5000L
+    }
+}
+"
                 }
             } catch (e: IllegalArgumentException) {
                 _actionMessage.value = e.message
