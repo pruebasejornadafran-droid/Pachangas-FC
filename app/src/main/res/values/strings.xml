@@ -3,4 +3,5 @@
     <string name="notification_channel_name">Convocatorias de los Lunes</string>
     <string name="notification_channel_desc">Avisos para confirmar asistencia al partido semanal de fútbol</string>
     <string name="sign_in_with_google">Entrar con Google</string>
+    <string name="default_web_client_id"></string>
 </resources>
