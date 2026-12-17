@@ -1,0 +1,92 @@
+{
+  "entities": {
+    "PlayerProfile": {
+      "title": "PlayerProfile",
+      "description": "Football player account profile with name and preferred positions.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Authenticated user UID." },
+        "displayName": { "type": "string", "description": "Player display name or nickname." },
+        "preferredPositions": { "type": "array", "description": "Preferred football positions (POR, DEF, MED, DEL)." },
+        "clubId": { "type": "string", "description": "Optional active club/group ID." },
+        "notificationsEnabled": { "type": "boolean", "description": "Whether weekly Monday reminders are enabled." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "displayName", "preferredPositions", "notificationsEnabled", "createdAt", "updatedAt"]
+    },
+    "FootballClub": {
+      "title": "FootballClub",
+      "description": "Shared group/peña of football friends playing on Mondays.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Club name." },
+        "ownerId": { "type": "string", "description": "UID of club creator." },
+        "inviteCode": { "type": "string", "description": "Invite code matching document ID." },
+        "memberUids": { "type": "array", "description": "UIDs of club members." },
+        "latestConvocatoriaId": { "type": "string", "description": "Optional latest convocatoria ID for syncing newly joined members." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["name", "ownerId", "inviteCode", "memberUids", "createdAt", "updatedAt"]
+    },
+    "Convocatoria": {
+      "title": "Convocatoria",
+      "description": "Weekly Monday football match call-up with optional randomized teams.",
+      "type": "object",
+      "properties": {
+        "clubId": { "type": "string", "description": "Parent club ID." },
+        "ownerId": { "type": "string", "description": "UID of creator." },
+        "memberUids": { "type": "array", "description": "Denormalized club member UIDs." },
+        "title": { "type": "string", "description": "Match title." },
+        "location": { "type": "string", "description": "Pitch or venue name." },
+        "matchDateEpochMs": { "type": "integer", "description": "Scheduled match timestamp in epoch milliseconds." },
+        "minPlayers": { "type": "integer", "description": "Minimum confirmed players required to draw teams (default 14)." },
+        "status": { "type": "string", "enum": ["OPEN", "TEAMS_READY", "COMPLETED"], "description": "Match lifecycle status." },
+        "attendeeIds": { "type": "array", "description": "Optional list of attendee document IDs for membership sync." },
+        "teamA": { "type": "array", "description": "Assigned players for Team A." },
+        "teamB": { "type": "array", "description": "Assigned players for Team B." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["clubId", "ownerId", "memberUids", "title", "location", "matchDateEpochMs", "minPlayers", "status", "createdAt", "updatedAt"]
+    },
+    "MatchAttendee": {
+      "title": "MatchAttendee",
+      "description": "Confirmed or declined player or manually added guest substitute.",
+      "type": "object",
+      "properties": {
+        "convocatoriaId": { "type": "string", "description": "Parent convocatoria ID." },
+        "clubId": { "type": "string", "description": "Parent club ID." },
+        "userId": { "type": "string", "description": "Player UID or empty string for manual guest substitutes." },
+        "addedByUid": { "type": "string", "description": "UID of user who confirmed or added this player." },
+        "memberUids": { "type": "array", "description": "Denormalized club member UIDs." },
+        "displayName": { "type": "string", "description": "Player or substitute name." },
+        "preferredPositions": { "type": "array", "description": "Preferred positions (POR, DEF, MED, DEL)." },
+        "guest": { "type": "boolean", "description": "True for manual substitute players without an app account." },
+        "attendanceStatus": { "type": "string", "enum": ["CONFIRMED", "DECLINED"], "description": "Attendance status." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["convocatoriaId", "clubId", "userId", "addedByUid", "memberUids", "displayName", "preferredPositions", "guest", "attendanceStatus", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/players/{userId}": {
+      "schema": { "$ref": "#/entities/PlayerProfile" },
+      "description": "Private player profiles keyed by userId."
+    },
+    "/clubs/{clubId}": {
+      "schema": { "$ref": "#/entities/FootballClub" },
+      "description": "Shared Monday football clubs indexed by inviteCode."
+    },
+    "/convocatorias/{convocatoriaId}": {
+      "schema": { "$ref": "#/entities/Convocatoria" },
+      "description": "Weekly Monday match convocatorias."
+    },
+    "/convocatorias/{convocatoriaId}/attendees/{attendeeId}": {
+      "schema": { "$ref": "#/entities/MatchAttendee" },
+      "description": "Confirmed players and manual substitutes for a convocatoria."
+    }
+  }
+}

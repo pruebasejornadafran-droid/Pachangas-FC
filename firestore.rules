@@ -1,0 +1,315 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPositionList(positions) {
+      return positions is list &&
+             positions.size() >= 1 &&
+             positions.size() <= 4 &&
+             positions.hasOnly(['POR', 'DEF', 'MED', 'DEL']);
+    }
+
+    function isValidMemberUids(uids) {
+      return uids is list &&
+             uids.size() >= 1 &&
+             uids.size() <= 100 &&
+             uids[0] is string;
+    }
+
+    function isValidAttendeeIds(ids) {
+      return ids is list &&
+             ids.size() <= 50 &&
+             (ids.size() == 0 || ids[0] is string);
+    }
+
+    function isValidTeamList(team) {
+      return team is list &&
+             team.size() <= 25 &&
+             (team.size() == 0 || team[0] is map);
+    }
+
+    function isValidPlayer(data) {
+      return data.userId is string &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.displayName is string &&
+             data.displayName.size() >= 2 &&
+             data.displayName.size() <= 40 &&
+             isValidPositionList(data.preferredPositions) &&
+             (!('clubId' in data) || (data.clubId is string && isValidId(data.clubId))) &&
+             data.notificationsEnabled is bool;
+    }
+
+    function isValidClub(data) {
+      return data.name is string &&
+             data.name.size() >= 2 &&
+             data.name.size() <= 50 &&
+             data.ownerId is string &&
+             data.ownerId.size() >= 1 &&
+             data.ownerId.size() <= 128 &&
+             data.inviteCode is string &&
+             data.inviteCode.size() >= 4 &&
+             data.inviteCode.size() <= 20 &&
+             data.inviteCode.matches('^[A-Z0-9\\-]+$') &&
+             (!('latestConvocatoriaId' in data) || (data.latestConvocatoriaId is string && isValidId(data.latestConvocatoriaId))) &&
+             isValidMemberUids(data.memberUids);
+    }
+
+    function isValidConvocatoria(data) {
+      return data.clubId is string &&
+             isValidId(data.clubId) &&
+             data.ownerId is string &&
+             data.ownerId.size() >= 1 &&
+             data.ownerId.size() <= 128 &&
+             isValidMemberUids(data.memberUids) &&
+             data.title is string &&
+             data.title.size() >= 3 &&
+             data.title.size() <= 80 &&
+             data.location is string &&
+             data.location.size() <= 80 &&
+             data.matchDateEpochMs is int &&
+             data.matchDateEpochMs > 0 &&
+             data.minPlayers is int &&
+             data.minPlayers >= 2 &&
+             data.minPlayers <= 30 &&
+             data.status in ['OPEN', 'TEAMS_READY', 'COMPLETED'] &&
+             (!('attendeeIds' in data) || isValidAttendeeIds(data.attendeeIds)) &&
+             (!('teamA' in data) || isValidTeamList(data.teamA)) &&
+             (!('teamB' in data) || isValidTeamList(data.teamB));
+    }
+
+    function isValidAttendee(data) {
+      return data.convocatoriaId is string &&
+             isValidId(data.convocatoriaId) &&
+             data.clubId is string &&
+             isValidId(data.clubId) &&
+             data.userId is string &&
+             data.userId.size() <= 128 &&
+             data.addedByUid is string &&
+             data.addedByUid.size() >= 1 &&
+             data.addedByUid.size() <= 128 &&
+             isValidMemberUids(data.memberUids) &&
+             data.displayName is string &&
+             data.displayName.size() >= 2 &&
+             data.displayName.size() <= 40 &&
+             isValidPositionList(data.preferredPositions) &&
+             data.guest is bool &&
+             data.attendanceStatus in ['CONFIRMED', 'DECLINED'];
+    }
+
+    // 1. Player profiles (owner-isolated, no PII stored)
+    match /players/{userId} {
+      allow get, list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'preferredPositions', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidPlayer(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidPlayer(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 2. Shared clubs / peñas
+    match /clubs/{clubId} {
+      allow get: if isSignedIn() && isValidId(clubId);
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(clubId) &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().inviteCode == clubId &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().memberUids.size() == 1 &&
+                       incoming().keys().hasAll(['name', 'ownerId', 'inviteCode', 'memberUids', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['name', 'ownerId', 'inviteCode', 'memberUids', 'latestConvocatoriaId', 'createdAt', 'updatedAt']) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidClub(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(clubId) &&
+                       isValidClub(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().inviteCode == existing().inviteCode &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       (
+                         // Owner renames club
+                         (request.auth.uid == existing().ownerId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
+                         // Any member updates latestConvocatoriaId when creating a convocatoria
+                         (request.auth.uid in existing().memberUids &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['latestConvocatoriaId', 'updatedAt'])) ||
+                         // New member joins using invite code
+                         (!(request.auth.uid in existing().memberUids) &&
+                          request.auth.uid in incoming().memberUids &&
+                          incoming().memberUids.hasAll(existing().memberUids) &&
+                          incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])) ||
+                         // Member leaves club (non-owner)
+                         (request.auth.uid in existing().memberUids &&
+                          request.auth.uid != existing().ownerId &&
+                          !(request.auth.uid in incoming().memberUids) &&
+                          existing().memberUids.hasAll(incoming().memberUids) &&
+                          incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(clubId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. Weekly Monday convocatorias
+    match /convocatorias/{convocatoriaId} {
+      allow get: if isSignedIn() &&
+                    isValidId(convocatoriaId) &&
+                    (request.auth.uid in existing().memberUids ||
+                     request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids);
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(convocatoriaId) &&
+                       isValidConvocatoria(incoming()) &&
+                       incoming().ownerId == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().status == 'OPEN' &&
+                       incoming().keys().hasAll(['clubId', 'ownerId', 'memberUids', 'title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['clubId', 'ownerId', 'memberUids', 'title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'attendeeIds', 'teamA', 'teamB', 'createdAt', 'updatedAt']) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       exists(/databases/$(database)/documents/clubs/$(incoming().clubId)) &&
+                       request.auth.uid in get(/databases/$(database)/documents/clubs/$(incoming().clubId)).data.memberUids;
+
+      allow update: if isSignedIn() &&
+                       isValidId(convocatoriaId) &&
+                       isValidConvocatoria(incoming()) &&
+                       incoming().clubId == existing().clubId &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       (
+                         // Club member updates randomized teams, attendeeIds, or marks completed
+                         (existing().status != 'COMPLETED' &&
+                          request.auth.uid in existing().memberUids &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['teamA', 'teamB', 'attendeeIds', 'status', 'updatedAt'])) ||
+                         // Creator edits match details
+                         (existing().status != 'COMPLETED' &&
+                          request.auth.uid == existing().ownerId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'updatedAt'])) ||
+                         // Newly joined club member syncs their UID into convocatoria memberUids
+                         (!(request.auth.uid in existing().memberUids) &&
+                          request.auth.uid in incoming().memberUids &&
+                          incoming().memberUids.hasAll(existing().memberUids) &&
+                          incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
+                          request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids)
+                       );
+
+      allow delete: if isSignedIn() && isValidId(convocatoriaId) && existing().ownerId == request.auth.uid;
+
+      // 4. Attendees (registered confirmations + manual guest substitutes)
+      match /attendees/{attendeeId} {
+        allow get: if isSignedIn() && isValidId(convocatoriaId) && isValidId(attendeeId) && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(convocatoriaId) &&
+                         isValidId(attendeeId) &&
+                         isValidAttendee(incoming()) &&
+                         incoming().convocatoriaId == convocatoriaId &&
+                         incoming().addedByUid == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         (
+                           (incoming().guest == false && attendeeId == request.auth.uid && incoming().userId == request.auth.uid) ||
+                           (incoming().guest == true && incoming().userId == '' && incoming().attendanceStatus == 'CONFIRMED')
+                         ) &&
+                         incoming().keys().hasAll(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp &&
+                         incoming().updatedAt <= request.time &&
+                         exists(/databases/$(database)/documents/convocatorias/$(convocatoriaId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/convocatorias/$(convocatoriaId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+                         isValidId(convocatoriaId) &&
+                         isValidId(attendeeId) &&
+                         isValidAttendee(incoming()) &&
+                         incoming().convocatoriaId == existing().convocatoriaId &&
+                         incoming().clubId == existing().clubId &&
+                         incoming().userId == existing().userId &&
+                         incoming().addedByUid == existing().addedByUid &&
+                         incoming().guest == existing().guest &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp &&
+                         incoming().updatedAt <= request.time &&
+                         (
+                           (existing().guest == false &&
+                            existing().userId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt'])) ||
+                           (existing().guest == true &&
+                            request.auth.uid in existing().memberUids &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt'])) ||
+                           (!(request.auth.uid in existing().memberUids) &&
+                            request.auth.uid in incoming().memberUids &&
+                            incoming().memberUids.hasAll(existing().memberUids) &&
+                            incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
+                            request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids)
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(convocatoriaId) &&
+                         isValidId(attendeeId) &&
+                         (
+                           (existing().guest == false && existing().userId == request.auth.uid) ||
+                           (existing().guest == true && request.auth.uid in existing().memberUids)
+                         );
+      }
+    }
+  }
+}
