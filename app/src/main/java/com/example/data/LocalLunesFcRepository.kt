@@ -8,36 +8,43 @@ import com.example.model.FootballClub
 import com.example.model.MatchAttendee
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
+import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
-import java.util.UUID
 
 class LocalLunesFcRepository {
 
-    private val profiles = MutableStateFlow>(emptyMap())
-    private val clubs = MutableStateFlow<List<FootballClub>>(emptyList())
-    private val convocatorias = MutableStateFlow<List<Convocatoria>>(emptyList())
-    private val attendeesByConv = MutableStateFlow>>(emptyMap())
+    private val profiles: MutableStateFlow> =
+        MutableStateFlow(emptyMap())
+    private val clubs: MutableStateFlow<List<FootballClub>> =
+        MutableStateFlow(emptyList())
+    private val convocatorias: MutableStateFlow<List<Convocatoria>> =
+        MutableStateFlow(emptyList())
+    private val attendeesByConv: MutableStateFlow>> =
+        MutableStateFlow(emptyMap())
 
     fun observePlayerProfile(userId: String): Flow<PlayerProfile?> =
-        profiles.map { it[userId] }
+        profiles.map { map -> map[userId] }
 
     fun observeMyClubs(userId: String): Flow<List<FootballClub>> =
-        clubs.map { list -> list.filter { userId in it.memberUids } }
+        clubs.map { list -> list.filter { club -> userId in club.memberUids } }
 
     fun observeConvocatorias(userId: String): Flow<List<Convocatoria>> =
         convocatorias.map { list ->
-            list.filter { userId in it.memberUids }
-                .sortedByDescending { it.matchDateEpochMs }
+            list.filter { conv -> userId in conv.memberUids }
+                .sortedByDescending { conv -> conv.matchDateEpochMs }
         }
 
     fun observeAttendees(convocatoriaId: String, userId: String): Flow<List<MatchAttendee>> =
-        attendeesByConv.map { map ->
+        attendeesByConv.map { map: Map<String, List<MatchAttendee>> ->
             map[convocatoriaId].orEmpty()
-                .filter { it.memberUids.isEmpty() || userId in it.memberUids }
-                .sortedWith(compareBy<MatchAttendee> { it.guest }.thenBy { it.displayName.lowercase() })
+                .filter { att -> att.memberUids.isEmpty() || userId in att.memberUids }
+                .sortedWith(
+                    compareBy<MatchAttendee> { it.guest }
+                        .thenBy { it.displayName.lowercase() }
+                )
         }
 
     suspend fun savePlayerProfile(
@@ -168,7 +175,7 @@ class LocalLunesFcRepository {
         val positions = profile.preferredPositions.ifEmpty { listOf(PlayerPosition.MED.code) }
         val members = (convocatoria.memberUids + userId).distinct()
 
-        attendeesByConv.update { map ->
+        attendeesByConv.update { map: Map<String, List<MatchAttendee>> ->
             val currentList = map[convocatoria.id].orEmpty()
             val existingIndex = currentList.indexOfFirst { it.id == userId || it.userId == userId }
             val updatedList = if (existingIndex >= 0) {
@@ -235,7 +242,7 @@ class LocalLunesFcRepository {
             attendanceStatus = AttendanceStatus.CONFIRMED.name,
         )
 
-        attendeesByConv.update { map ->
+        attendeesByConv.update { map: Map<String, List<MatchAttendee>> ->
             map + (convocatoria.id to (map[convocatoria.id].orEmpty() + guest))
         }
         convocatorias.update { list ->
@@ -251,7 +258,7 @@ class LocalLunesFcRepository {
     }
 
     suspend fun removeAttendee(convocatoriaId: String, attendeeId: String): Result<Unit> = runCatching {
-        attendeesByConv.update { map ->
+        attendeesByConv.update { map: Map<String, List<MatchAttendee>> ->
             map + (convocatoriaId to map[convocatoriaId].orEmpty().filterNot { it.id == attendeeId })
         }
         convocatorias.update { list ->
