@@ -9,40 +9,62 @@ import com.example.model.MatchAttendee
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
 import java.util.UUID
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.flow
 
 class LocalLunesFcRepository {
 
     private val lock = Any()
+    private val changes = MutableSharedFlow<Unit>(
+        replay = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    ).apply { tryEmit(Unit) }
 
-    private val profilesFlow = MutableStateFlow>(emptyMap())
-    private val clubsFlow = MutableStateFlow<List<FootballClub>>(emptyList())
-    private val convocatoriasFlow = MutableStateFlow<List<Convocatoria>>(emptyList())
-    private val attendeesFlow = MutableStateFlow>>(emptyMap())
+    private var profilesMap: Map<String, PlayerProfile> = emptyMap()
+    private var clubsList: List<FootballClub> = emptyList()
+    private var convocatoriasList: List<Convocatoria> = emptyList()
+    private var attendeesMap: Map<String, List<MatchAttendee>> = emptyMap()
+
+    private fun notifyChange() {
+        changes.tryEmit(Unit)
+    }
+
+    private fun <T> observeSnapshot(selector: () -> T): Flow<T> = flow {
+        emit(selector())
+        changes.collect {
+            emit(selector())
+        }
+    }
 
     fun observePlayerProfile(userId: String): Flow<PlayerProfile?> =
-        profilesFlow.map { map -> map[userId] }
+        observeSnapshot { synchronized(lock) { profilesMap[userId] } }
 
     fun observeMyClubs(userId: String): Flow<List<FootballClub>> =
-        clubsFlow.map { list -> list.filter { club -> userId in club.memberUids } }
+        observeSnapshot {
+            synchronized(lock) { clubsList.filter { club -> userId in club.memberUids } }
+        }
 
     fun observeConvocatorias(userId: String): Flow<List<Convocatoria>> =
-        convocatoriasFlow.map { list ->
-            list.filter { conv -> userId in conv.memberUids }
-                .sortedByDescending { conv -> conv.matchDateEpochMs }
+        observeSnapshot {
+            synchronized(lock) {
+                convocatoriasList
+                    .filter { conv -> userId in conv.memberUids }
+                    .sortedByDescending { conv -> conv.matchDateEpochMs }
+            }
         }
 
     fun observeAttendees(convocatoriaId: String, userId: String): Flow<List<MatchAttendee>> =
-        attendeesFlow.map { map ->
-            val current = map[convocatoriaId] ?: emptyList()
-            current
-                .filter { att -> att.memberUids.isEmpty() || userId in att.memberUids }
-                .sortedWith(
-                    compareBy<MatchAttendee> { it.guest }
-                        .thenBy { it.displayName.lowercase() }
-                )
+        observeSnapshot {
+            synchronized(lock) {
+                attendeesMap[convocatoriaId].orEmpty()
+                    .filter { att -> att.memberUids.isEmpty() || userId in att.memberUids }
+                    .sortedWith(
+                        compareBy<MatchAttendee> { it.guest }
+                            .thenBy { it.displayName.lowercase() }
+                    )
+            }
         }
 
     suspend fun savePlayerProfile(
@@ -57,8 +79,7 @@ class LocalLunesFcRepository {
         require(positionCodes.isNotEmpty()) { "Selecciona al menos una posición preferida." }
 
         synchronized(lock) {
-            val current = profilesFlow.value
-            val existing = current[userId]
+            val existing = profilesMap[userId]
             val updated = PlayerProfile(
                 id = existing?.id?.ifBlank { userId } ?: userId,
                 userId = userId,
@@ -67,8 +88,9 @@ class LocalLunesFcRepository {
                 clubId = existing?.clubId,
                 notificationsEnabled = notificationsEnabled,
             )
-            profilesFlow.value = current + (userId to updated)
+            profilesMap = profilesMap + (userId to updated)
         }
+        notifyChange()
     }
 
     suspend fun createClub(userId: String, clubName: String): Result<FootballClub> = runCatching {
@@ -86,13 +108,13 @@ class LocalLunesFcRepository {
         )
 
         synchronized(lock) {
-            clubsFlow.value = clubsFlow.value + newClub
-            val currentProfiles = profilesFlow.value
-            val p = currentProfiles[userId]
+            clubsList = clubsList + newClub
+            val p = profilesMap[userId]
             if (p != null) {
-                profilesFlow.value = currentProfiles + (userId to p.copy(clubId = inviteCode))
+                profilesMap = profilesMap + (userId to p.copy(clubId = inviteCode))
             }
         }
+        notifyChange()
         newClub
     }
 
@@ -102,14 +124,13 @@ class LocalLunesFcRepository {
             "Introduce un código de invitación válido (ej. LUNES-A1B2)."
         }
 
-        synchronized(lock) {
-            val existingClub = clubsFlow.value.firstOrNull {
+        val targetClub = synchronized(lock) {
+            val existingClub = clubsList.firstOrNull {
                 it.id.equals(code, ignoreCase = true) || it.inviteCode.equals(code, ignoreCase = true)
             }
-
-            val targetClub = if (existingClub != null) {
+            val club = if (existingClub != null) {
                 val updated = existingClub.copy(memberUids = (existingClub.memberUids + userId).distinct())
-                clubsFlow.value = clubsFlow.value.map { if (it.id == existingClub.id) updated else it }
+                clubsList = clubsList.map { if (it.id == existingClub.id) updated else it }
                 updated
             } else {
                 val joined = FootballClub(
@@ -119,17 +140,17 @@ class LocalLunesFcRepository {
                     inviteCode = code,
                     memberUids = listOf(userId),
                 )
-                clubsFlow.value = clubsFlow.value + joined
+                clubsList = clubsList + joined
                 joined
             }
-
-            val currentProfiles = profilesFlow.value
-            val p = currentProfiles[userId]
+            val p = profilesMap[userId]
             if (p != null) {
-                profilesFlow.value = currentProfiles + (userId to p.copy(clubId = targetClub.id))
+                profilesMap = profilesMap + (userId to p.copy(clubId = club.id))
             }
-            targetClub
+            club
         }
+        notifyChange()
+        targetClub
     }
 
     suspend fun createConvocatoria(
@@ -164,11 +185,12 @@ class LocalLunesFcRepository {
         )
 
         synchronized(lock) {
-            convocatoriasFlow.value = convocatoriasFlow.value + newConv
-            clubsFlow.value = clubsFlow.value.map {
+            convocatoriasList = convocatoriasList + newConv
+            clubsList = clubsList.map {
                 if (it.id == club.id) it.copy(latestConvocatoriaId = convId) else it
             }
         }
+        notifyChange()
         convId
     }
 
@@ -183,8 +205,7 @@ class LocalLunesFcRepository {
         val members = (convocatoria.memberUids + userId).distinct()
 
         synchronized(lock) {
-            val map = attendeesFlow.value
-            val currentList = map[convocatoria.id] ?: emptyList()
+            val currentList = attendeesMap[convocatoria.id].orEmpty()
             val existingIndex = currentList.indexOfFirst { it.id == userId || it.userId == userId }
             val updatedList = if (existingIndex >= 0) {
                 currentList.mapIndexed { idx, item ->
@@ -211,9 +232,9 @@ class LocalLunesFcRepository {
                     attendanceStatus = status,
                 )
             }
-            attendeesFlow.value = map + (convocatoria.id to updatedList)
+            attendeesMap = attendeesMap + (convocatoria.id to updatedList)
 
-            convocatoriasFlow.value = convocatoriasFlow.value.map {
+            convocatoriasList = convocatoriasList.map {
                 if (it.id == convocatoria.id) {
                     it.copy(
                         memberUids = members,
@@ -222,6 +243,7 @@ class LocalLunesFcRepository {
                 } else it
             }
         }
+        notifyChange()
     }
 
     suspend fun addManualSubstitute(
@@ -249,11 +271,10 @@ class LocalLunesFcRepository {
         )
 
         synchronized(lock) {
-            val map = attendeesFlow.value
-            val currentList = map[convocatoria.id] ?: emptyList()
-            attendeesFlow.value = map + (convocatoria.id to (currentList + guest))
+            val currentList = attendeesMap[convocatoria.id].orEmpty()
+            attendeesMap = attendeesMap + (convocatoria.id to (currentList + guest))
 
-            convocatoriasFlow.value = convocatoriasFlow.value.map {
+            convocatoriasList = convocatoriasList.map {
                 if (it.id == convocatoria.id) {
                     it.copy(
                         memberUids = members,
@@ -262,25 +283,26 @@ class LocalLunesFcRepository {
                 } else it
             }
         }
+        notifyChange()
     }
 
     suspend fun removeAttendee(convocatoriaId: String, attendeeId: String): Result<Unit> = runCatching {
         synchronized(lock) {
-            val map = attendeesFlow.value
-            val currentList = map[convocatoriaId] ?: emptyList()
-            attendeesFlow.value = map + (convocatoriaId to currentList.filterNot { it.id == attendeeId })
+            val currentList = attendeesMap[convocatoriaId].orEmpty()
+            attendeesMap = attendeesMap + (convocatoriaId to currentList.filterNot { it.id == attendeeId })
 
-            convocatoriasFlow.value = convocatoriasFlow.value.map {
+            convocatoriasList = convocatoriasList.map {
                 if (it.id == convocatoriaId) {
                     it.copy(attendeeIds = it.attendeeIds.filterNot { id -> id == attendeeId })
                 } else it
             }
         }
+        notifyChange()
     }
 
     suspend fun saveGeneratedTeams(convocatoriaId: String, teams: GeneratedTeams): Result<Unit> = runCatching {
         synchronized(lock) {
-            convocatoriasFlow.value = convocatoriasFlow.value.map {
+            convocatoriasList = convocatoriasList.map {
                 if (it.id == convocatoriaId) {
                     it.copy(
                         teamA = teams.teamA,
@@ -290,14 +312,16 @@ class LocalLunesFcRepository {
                 } else it
             }
         }
+        notifyChange()
     }
 
     suspend fun markConvocatoriaCompleted(convocatoriaId: String): Result<Unit> = runCatching {
         synchronized(lock) {
-            convocatoriasFlow.value = convocatoriasFlow.value.map {
+            convocatoriasList = convocatoriasList.map {
                 if (it.id == convocatoriaId) it.copy(status = ConvocatoriaStatus.COMPLETED.name)
                 else it
             }
         }
+        notifyChange()
     }
 }
