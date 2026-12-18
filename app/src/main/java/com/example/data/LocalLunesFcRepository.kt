@@ -16,14 +16,10 @@ import kotlinx.coroutines.flow.update
 
 class LocalLunesFcRepository {
 
-    private val profiles: MutableStateFlow> =
-        MutableStateFlow(emptyMap())
-    private val clubs: MutableStateFlow<List<FootballClub>> =
-        MutableStateFlow(emptyList())
-    private val convocatorias: MutableStateFlow<List<Convocatoria>> =
-        MutableStateFlow(emptyList())
-    private val attendeesByConv: MutableStateFlow>> =
-        MutableStateFlow(emptyMap())
+    private val profiles = MutableStateFlow>(emptyMap())
+    private val clubs = MutableStateFlow<List<FootballClub>>(emptyList())
+    private val convocatorias = MutableStateFlow<List<Convocatoria>>(emptyList())
+    private val attendeesByConv = MutableStateFlow>>(emptyMap())
 
     fun observePlayerProfile(userId: String): Flow<PlayerProfile?> =
         profiles.map { map -> map[userId] }
@@ -38,7 +34,7 @@ class LocalLunesFcRepository {
         }
 
     fun observeAttendees(convocatoriaId: String, userId: String): Flow<List<MatchAttendee>> =
-        attendeesByConv.map { map: Map<String, List<MatchAttendee>> ->
+        attendeesByConv.map { map ->
             map[convocatoriaId].orEmpty()
                 .filter { att -> att.memberUids.isEmpty() || userId in att.memberUids }
                 .sortedWith(
@@ -175,7 +171,7 @@ class LocalLunesFcRepository {
         val positions = profile.preferredPositions.ifEmpty { listOf(PlayerPosition.MED.code) }
         val members = (convocatoria.memberUids + userId).distinct()
 
-        attendeesByConv.update { map: Map<String, List<MatchAttendee>> ->
+        attendeesByConv.update { map ->
             val currentList = map[convocatoria.id].orEmpty()
             val existingIndex = currentList.indexOfFirst { it.id == userId || it.userId == userId }
             val updatedList = if (existingIndex >= 0) {
@@ -242,7 +238,7 @@ class LocalLunesFcRepository {
             attendanceStatus = AttendanceStatus.CONFIRMED.name,
         )
 
-        attendeesByConv.update { map: Map<String, List<MatchAttendee>> ->
+        attendeesByConv.update { map ->
             map + (convocatoria.id to (map[convocatoria.id].orEmpty() + guest))
         }
         convocatorias.update { list ->
@@ -258,7 +254,7 @@ class LocalLunesFcRepository {
     }
 
     suspend fun removeAttendee(convocatoriaId: String, attendeeId: String): Result<Unit> = runCatching {
-        attendeesByConv.update { map: Map<String, List<MatchAttendee>> ->
+        attendeesByConv.update { map ->
             map + (convocatoriaId to map[convocatoriaId].orEmpty().filterNot { it.id == attendeeId })
         }
         convocatorias.update { list ->
