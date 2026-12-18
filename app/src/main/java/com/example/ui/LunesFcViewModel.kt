@@ -3,7 +3,7 @@ package com.example.ui
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.LocalLunesFcRepository
+import com.example.data.LocalPachangasFcRepository
 import com.example.domain.TeamGenerator
 import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
@@ -26,8 +26,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class LunesFcViewModel(
-    private val repository: LocalLunesFcRepository = LocalLunesFcRepository(),
+class PachangasFcViewModel(
+    private val repository: LocalPachangasFcRepository = LocalPachangasFcRepository(),
     val currentUserId: String = "local-player-1",
 ) : ViewModel() {
 
@@ -265,7 +265,7 @@ class LunesFcViewModel(
     }
 
     private companion object {
-        const val TAG = "LunesFcVM"
+        const val TAG = "PachangasFcVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
     }
 }

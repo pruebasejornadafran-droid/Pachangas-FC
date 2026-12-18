@@ -58,7 +58,7 @@ private val LightColorScheme = lightColorScheme(
     onError = Color.White
 )
 
-val LunesFcShapes = Shapes(
+val PachangasFcShapes = Shapes(
     small = RoundedCornerShape(10.dp),
     medium = RoundedCornerShape(16.dp),
     large = RoundedCornerShape(24.dp),
@@ -66,7 +66,7 @@ val LunesFcShapes = Shapes(
 )
 
 @Composable
-fun LunesFcTheme(
+fun PachangasFcTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit
@@ -82,8 +82,8 @@ fun LunesFcTheme(
 
     MaterialTheme(
         colorScheme = colorScheme,
-        typography = LunesFcTypography,
-        shapes = LunesFcShapes,
+        typography = PachangasFcTypography,
+        shapes = PachangasFcShapes,
         content = content
     )
 }

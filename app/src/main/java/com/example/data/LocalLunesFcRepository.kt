@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
 
-class LocalLunesFcRepository {
+class LocalPachangasFcRepository {
 
     private val lock = Any()
     private val changes = MutableSharedFlow<Unit>(

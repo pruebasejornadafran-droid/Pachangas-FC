@@ -22,7 +22,7 @@ val PlusJakartaSansFontFamily = FontFamily(
     Font(R.font.plus_jakarta_sans, FontWeight.Bold),
 )
 
-val LunesFcTypography = Typography(
+val PachangasFcTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = SpaceGroteskFontFamily,
         fontWeight = FontWeight.Bold,

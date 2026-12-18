@@ -238,7 +238,7 @@ fun ClubOnboardingScreen(
     onJoinClub: (String) -> Unit,
     onSignOut: () -> Unit,
 ) {
-    var clubName by remember { mutableStateOf("Peña de los Lunes") }
+    var clubName by remember { mutableStateOf("Peña de los Pachangas") }
     var inviteCode by remember { mutableStateOf("") }
 
     Box(
@@ -564,7 +564,7 @@ fun ProfileTabScreen(
                                     type = "text/plain"
                                     putExtra(
                                         Intent.EXTRA_TEXT,
-                                        "¡Únete a nuestra peña '${club.name}' en Lunes FC! Código de invitación: ${club.inviteCode}"
+                                        "¡Únete a nuestra peña '${club.name}' en Pachangas FC! Código de invitación: ${club.inviteCode}"
                                     )
                                 }
                                 context.startActivity(Intent.createChooser(sendIntent, "Invitar colegas"))

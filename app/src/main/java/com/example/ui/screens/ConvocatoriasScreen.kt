@@ -155,7 +155,7 @@ fun ConvocatoriasScreen(
                                 type = "text/plain"
                                 putExtra(
                                     Intent.EXTRA_TEXT,
-                                    "¡Apúntate al partido del lunes en Lunes FC! Peña '${activeClub.name}' · Código: ${activeClub.inviteCode}"
+                                    "¡Apúntate al partido del lunes en Pachangas FC! Peña '${activeClub.name}' · Código: ${activeClub.inviteCode}"
                                 )
                             }
                             context.startActivity(Intent.createChooser(sendIntent, "Compartir código"))
@@ -822,7 +822,7 @@ private fun CreateConvocatoriaDialog(
     val baseMonday = remember { nextMondayEpochMs(20, 0) }
     var weekOffset by remember { mutableIntStateOf(0) }
     val selectedDateMs = baseMonday + TimeUnit.DAYS.toMillis(weekOffset * 7L)
-    var title by remember { mutableStateOf("Partido del Lunes") }
+    var title by remember { mutableStateOf("Partido del Pachangas") }
     var location by remember { mutableStateOf("Polideportivo Municipal") }
     var minPlayers by remember { mutableIntStateOf(14) }
 

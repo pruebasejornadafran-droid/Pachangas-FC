@@ -10,7 +10,7 @@ class MondayReminderReceiver : BroadcastReceiver() {
             context = context,
             convocatoriaId = null,
             title = "¡Hoy es lunes de fútbol!",
-            body = "Entra a Lunes FC para confirmar tu asistencia al partido de esta semana."
+            body = "Entra a Pachangas FC para confirmar tu asistencia al partido de esta semana."
         )
     }
 }

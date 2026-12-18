@@ -1,6 +1,6 @@
 {
-  "name": "Lunes FC",
-  "description": "App para organizar los partidos de fútbol de los lunes entre colegas: perfiles con posiciones preferidas, convocatorias semanales con notificaciones, confirmación de asistencia, creación aleatoria de equipos y suplentes manuales.",
+  "name": "Pachangas FC",
+  "description": "App para organizar los partidos de fútbol de las peñas: perfiles con posiciones preferidas, convocatorias semanales con notificaciones, confirmación de asistencia, creación aleatoria de equipos y suplentes manuales.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

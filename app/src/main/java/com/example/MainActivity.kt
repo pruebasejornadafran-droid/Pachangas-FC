@@ -47,14 +47,14 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.ConvocatoriaStatus
 import com.example.model.UiState
 import com.example.notifications.NotificationHelper
-import com.example.ui.LunesFcViewModel
+import com.example.ui.PachangasFcViewModel
 import com.example.ui.components.formatMatchDate
 import com.example.ui.screens.ClubOnboardingScreen
 import com.example.ui.screens.ConvocatoriasScreen
 import com.example.ui.screens.OnboardingProfileScreen
 import com.example.ui.screens.ProfileTabScreen
 import com.example.ui.screens.TeamsScreen
-import com.example.ui.theme.LunesFcTheme
+import com.example.ui.theme.PachangasFcTheme
 
 private const val LOCAL_USER_ID = "local-player-1"
 
@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
         pendingConvocatoriaId = intent?.getStringExtra(NotificationHelper.EXTRA_CONVOCATORIA_ID)
 
         setContent {
-            LunesFcTheme {
+            PachangasFcTheme {
                 AppContent(
                     deepLinkConvocatoriaId = pendingConvocatoriaId,
                     onConsumeDeepLink = { pendingConvocatoriaId = null }
@@ -120,7 +120,7 @@ private fun AuthenticatedShell(
     onConsumeDeepLink: () -> Unit,
 ) {
     val context = LocalContext.current
-    val viewModel: LunesFcViewModel = viewModel(key = currentUserId)
+    val viewModel: PachangasFcViewModel = viewModel(key = currentUserId)
 
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val clubsState by viewModel.clubsState.collectAsStateWithLifecycle()

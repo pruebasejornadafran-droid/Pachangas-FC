@@ -102,7 +102,7 @@ test("Clubs, Convocatorias, and Attendees support multi-friend workflow and deny
   // Alice creates a club
   await assertSucceeds(
     aliceDb.collection("clubs").doc("LUNES-2026").set({
-      name: "Pena de los Lunes",
+      name: "Pena de los Pachangas",
       ownerId: ALICE_UID,
       inviteCode: "LUNES-2026",
       memberUids: [ALICE_UID],
@@ -130,7 +130,7 @@ test("Clubs, Convocatorias, and Attendees support multi-friend workflow and deny
       clubId: "LUNES-2026",
       ownerId: ALICE_UID,
       memberUids: [ALICE_UID, BOB_UID],
-      title: "Lunes 20:00",
+      title: "Pachangas 20:00",
       location: "Campo Norte",
       matchDateEpochMs: Date.now() + 86400000,
       minPlayers: 14,

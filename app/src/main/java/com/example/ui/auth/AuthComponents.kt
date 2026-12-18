@@ -276,7 +276,7 @@ fun AuthScreen(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Lunes FC",
+                        text = "Pachangas FC",
                         style = MaterialTheme.typography.displaySmall,
                         color = Color.White,
                     )

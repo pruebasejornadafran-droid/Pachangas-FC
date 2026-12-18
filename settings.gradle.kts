@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Lunes FC"
+rootProject.name = "Pachangas FC"
 
 include(":app")

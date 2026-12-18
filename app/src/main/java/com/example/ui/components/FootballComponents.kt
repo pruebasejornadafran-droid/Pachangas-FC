@@ -346,7 +346,7 @@ fun nextMondayEpochMs(hour: Int = 20, minute: Int = 0): Long {
 }
 
 fun formatMatchDate(epochMs: Long): String {
-    if (epochMs <= 0L) return "Lunes por definir"
+    if (epochMs <= 0L) return "Pachangas por definir"
     val formatter = SimpleDateFormat("EEEE d MMM · HH:mm", Locale("es", "ES"))
     val formatted = formatter.format(Date(epochMs))
     return formatted.replaceFirstChar { it.titlecase(Locale("es", "ES")) }
