@@ -269,29 +269,3 @@ class LunesFcViewModel(
         const val STOP_TIMEOUT_MILLIS = 5000L
     }
 }
-"
-                }
-            } catch (e: IllegalArgumentException) {
-                _actionMessage.value = e.message
-            }
-        }
-    }
-
-    fun markCompleted(convocatoriaId: String) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            val result = repository.markConvocatoriaCompleted(convocatoriaId)
-            _isBusy.value = false
-            result.onSuccess {
-                _actionMessage.value = "Partido cerrado como finalizado"
-            }.onFailure { err ->
-                _actionMessage.value = err.localizedMessage ?: "Error al cerrar el partido"
-            }
-        }
-    }
-
-    private companion object {
-        const val TAG = "LunesFcVM"
-        const val STOP_TIMEOUT_MILLIS = 5000L
-    }
-}
