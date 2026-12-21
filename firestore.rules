@@ -252,7 +252,14 @@ service cloud.firestore {
 
       // 4. Attendees (registered confirmations + manual guest substitutes)
       match /attendees/{attendeeId} {
-        allow get: if isSignedIn() && isValidId(convocatoriaId) && isValidId(attendeeId) && request.auth.uid in existing().memberUids;
+        allow get: if isSignedIn() &&
+                      isValidId(convocatoriaId) &&
+                      isValidId(attendeeId) &&
+                      (
+                        resource == null ||
+                        request.auth.uid in existing().memberUids ||
+                        request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids
+                      );
         allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
 
         allow create: if isSignedIn() &&

@@ -28,13 +28,11 @@ import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 class PachangasFcRepository(
-    private val db: FirebaseFirestore,
+    private val db: FirebaseFirestore = FirebaseFirestore.getInstance(),
     private val auth: FirebaseAuth = Firebase.auth,
 ) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        FirebaseFirestore.getInstance()
     )
 
     private fun requireUserId(): String {

@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "839833739293",
+    "project_id": "pachangas-fc",
+    "storage_bucket": "pachangas-fc.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:839833739293:android:16394675a87281cf88e6f4",
+        "android_client_info": {
+          "package_name": "com.aistudio.lunesfc.k7m2px"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "839833739293-r41cidpqhagvuftgn677ioj2nkobchci.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.lunesfc.k7m2px",
+            "certificate_hash": "6803bc090bb99a1e1879af270ff1f1f921bf5089"
+          }
+        },
+        {
+          "client_id": "839833739293-g98rmmntgo7tiiu5e36ti40t1l7hv5ev.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyANpDpKA3rgBN9islK9OrHp_zxEYOiwzvo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "839833739293-g98rmmntgo7tiiu5e36ti40t1l7hv5ev.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

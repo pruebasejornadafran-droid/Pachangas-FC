@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
-    <string name="firestore_database_id" translatable="false">ai-studio-android-lunesfc-7fef7756-13e9-4d4b-b076-bdca200bf6df</string>
+    <string name="firestore_database_id" translatable="false">(default)</string>
 </resources>

@@ -1,5 +1,13 @@
 package com.example
 
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.credentials.CredentialManager
+import com.example.ui.auth.AuthScreen
+import com.example.ui.auth.signOut
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -104,12 +112,30 @@ fun AppContent(
     deepLinkConvocatoriaId: String?,
     onConsumeDeepLink: () -> Unit,
 ) {
-    AuthenticatedShell(
-        currentUserId = LOCAL_USER_ID,
-        defaultDisplayName = "Jugador Local",
-        deepLinkConvocatoriaId = deepLinkConvocatoriaId,
-        onConsumeDeepLink = onConsumeDeepLink,
-    )
+    val auth = remember { Firebase.auth }
+    var currentUser by remember { mutableStateOf(auth.currentUser) }
+
+    DisposableEffect(auth) {
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            currentUser = firebaseAuth.currentUser
+        }
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
+    }
+
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(
+            onAuthSuccess = { currentUser = auth.currentUser }
+        )
+    } else {
+        AuthenticatedShell(
+            currentUserId = user.uid,
+            defaultDisplayName = user.displayName.orEmpty(),
+            deepLinkConvocatoriaId = deepLinkConvocatoriaId,
+            onConsumeDeepLink = onConsumeDeepLink,
+        )
+    }
 }
 
 @Composable
@@ -120,7 +146,12 @@ private fun AuthenticatedShell(
     onConsumeDeepLink: () -> Unit,
 ) {
     val context = LocalContext.current
-    val viewModel: PachangasFcViewModel = viewModel(key = currentUserId)
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val viewModel: PachangasFcViewModel = viewModel(
+        key = currentUserId,
+        factory = PachangasFcViewModel.factory(currentUserId)
+    )
 
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val clubsState by viewModel.clubsState.collectAsStateWithLifecycle()
@@ -171,7 +202,12 @@ private fun AuthenticatedShell(
         BackHandler { currentTab = MainTab.CONVOCATORIAS }
     }
 
-    val handleSignOut: () -> Unit = {}
+    val handleSignOut: () -> Unit = {
+        signOut(
+            credentialManager = credentialManager,
+            scope = scope,
+        )
+    }
 
     when (val pState = profileState) {
         UiState.Loading -> {

@@ -2,8 +2,9 @@ package com.example.ui
 
 import android.util.Log
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.example.data.LocalPachangasFcRepository
+import com.example.data.PachangasFcRepository
 import com.example.domain.TeamGenerator
 import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
@@ -27,8 +28,8 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PachangasFcViewModel(
-    private val repository: LocalPachangasFcRepository = LocalPachangasFcRepository(),
-    val currentUserId: String = "local-player-1",
+    private val repository: PachangasFcRepository = PachangasFcRepository(),
+    val currentUserId: String,
 ) : ViewModel() {
 
     private val _selectedConvocatoriaId = MutableStateFlow<String?>(null)
@@ -122,7 +123,7 @@ class PachangasFcViewModel(
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.savePlayerProfile(currentUserId, displayName, positions, notificationsEnabled)
+            val result = repository.savePlayerProfile(displayName, positions, notificationsEnabled)
             _isBusy.value = false
             result.onSuccess {
                 _actionMessage.value = "Perfil guardado"
@@ -136,7 +137,7 @@ class PachangasFcViewModel(
     fun createClub(name: String, onCreated: (FootballClub) -> Unit = {}) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.createClub(currentUserId, name)
+            val result = repository.createClub(name)
             _isBusy.value = false
             result.onSuccess { club ->
                 _actionMessage.value = "Peña creada. Código: ${club.inviteCode}"
@@ -150,7 +151,7 @@ class PachangasFcViewModel(
     fun joinClub(code: String, onJoined: (FootballClub) -> Unit = {}) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.joinClubByCode(currentUserId, code)
+            val result = repository.joinClubByCode(code)
             _isBusy.value = false
             result.onSuccess { club ->
                 _actionMessage.value = "Te has unido a ${club.name}"
@@ -171,7 +172,7 @@ class PachangasFcViewModel(
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.createConvocatoria(currentUserId, club, title, location, matchDateEpochMs, minPlayers)
+            val result = repository.createConvocatoria(club, title, location, matchDateEpochMs, minPlayers)
             _isBusy.value = false
             result.onSuccess { id ->
                 _selectedConvocatoriaId.value = id
@@ -186,7 +187,7 @@ class PachangasFcViewModel(
     fun confirmAttendance(convocatoria: Convocatoria, profile: PlayerProfile, confirming: Boolean) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.setMyAttendance(currentUserId, convocatoria, profile, confirming)
+            val result = repository.setMyAttendance(convocatoria, profile, confirming)
             _isBusy.value = false
             result.onSuccess {
                 _actionMessage.value = if (confirming) {
@@ -208,7 +209,7 @@ class PachangasFcViewModel(
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.addManualSubstitute(currentUserId, convocatoria, name, position)
+            val result = repository.addManualSubstitute(convocatoria, name, position)
             _isBusy.value = false
             result.onSuccess {
                 _actionMessage.value = "$name añadido como suplente (${position.code})"
@@ -264,8 +265,19 @@ class PachangasFcViewModel(
         }
     }
 
-    private companion object {
-        const val TAG = "PachangasFcVM"
-        const val STOP_TIMEOUT_MILLIS = 5000L
+    companion object {
+        private const val TAG = "PachangasFcVM"
+        private const val STOP_TIMEOUT_MILLIS = 5000L
+
+        fun factory(userId: String): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return PachangasFcViewModel(
+                        repository = PachangasFcRepository(),
+                        currentUserId = userId,
+                    ) as T
+                }
+            }
     }
 }
