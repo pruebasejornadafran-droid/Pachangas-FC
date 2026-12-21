@@ -331,6 +331,7 @@ fun OverallBadge(
 fun PlayerStatsEditor(
     stats: PlayerStats,
     onStatsChange: (PlayerStats) -> Unit,
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val overall = stats.calculateOverall()
@@ -346,9 +347,10 @@ fun PlayerStatsEditor(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Estadísticas de jugador", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Del 1 al 99 (ponte lo que creas… o lo que te atrevas).",
+                    text = if (enabled) "Del 1 al 99 (ponte lo que creas… o lo que te atrevas)."
+                    else "Tus notas han sido fijadas por el administrador.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
                 )
             }
             Row(
@@ -360,12 +362,12 @@ fun PlayerStatsEditor(
             }
         }
 
-        StatSliderRow("Ritmo (RIT)", stats.ritmo) { onStatsChange(stats.copy(ritmo = it)) }
-        StatSliderRow("Tiro (TIR)", stats.tiro) { onStatsChange(stats.copy(tiro = it)) }
-        StatSliderRow("Pase (PAS)", stats.pase) { onStatsChange(stats.copy(pase = it)) }
-        StatSliderRow("Regate (REG)", stats.regate) { onStatsChange(stats.copy(regate = it)) }
-        StatSliderRow("Defensa (DEF)", stats.defensa) { onStatsChange(stats.copy(defensa = it)) }
-        StatSliderRow("Físico (FIS)", stats.fisico) { onStatsChange(stats.copy(fisico = it)) }
+        StatSliderRow("Ritmo (RIT)", stats.ritmo, enabled) { onStatsChange(stats.copy(ritmo = it)) }
+        StatSliderRow("Tiro (TIR)", stats.tiro, enabled) { onStatsChange(stats.copy(tiro = it)) }
+        StatSliderRow("Pase (PAS)", stats.pase, enabled) { onStatsChange(stats.copy(pase = it)) }
+        StatSliderRow("Regate (REG)", stats.regate, enabled) { onStatsChange(stats.copy(regate = it)) }
+        StatSliderRow("Defensa (DEF)", stats.defensa, enabled) { onStatsChange(stats.copy(defensa = it)) }
+        StatSliderRow("Físico (FIS)", stats.fisico, enabled) { onStatsChange(stats.copy(fisico = it)) }
     }
 }
 
@@ -373,6 +375,7 @@ fun PlayerStatsEditor(
 private fun StatSliderRow(
     label: String,
     value: Int,
+    enabled: Boolean,
     onValueChange: (Int) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -386,13 +389,14 @@ private fun StatSliderRow(
                 text = "${value.coerceIn(1, 99)}",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                color = PitchEmerald
+                color = if (enabled) PitchEmerald else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
         Slider(
             value = value.coerceIn(1, 99).toFloat(),
             onValueChange = { onValueChange(it.roundToInt().coerceIn(1, 99)) },
             valueRange = 1f..99f,
+            enabled = enabled,
             modifier = Modifier.height(30.dp)
         )
     }

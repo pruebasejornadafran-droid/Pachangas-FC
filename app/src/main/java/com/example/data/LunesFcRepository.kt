@@ -1,7 +1,7 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
+import android.util.Log
 import com.example.domain.GeneratedTeams
 import com.example.model.AttendanceStatus
 import com.example.model.Convocatoria
@@ -10,6 +10,7 @@ import com.example.model.FootballClub
 import com.example.model.MatchAttendee
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
+import com.example.model.PlayerStats
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -26,7 +27,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
-import com.example.model.PlayerStats
 
 class PachangasFcRepository(
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance(),
@@ -51,6 +51,37 @@ class PachangasFcRepository(
             handleFirestoreError(exceptionToLog, operationType, path)
         }
         throw error
+    }
+
+    fun observeIsAdmin(userId: String): Flow<Boolean> = flow {
+        val uid = requireUserId()
+        require(uid == userId) { "Usuario no coincide con la sesión actual." }
+        emitAll(
+            db.collection("admins").document(uid)
+                .snapshots()
+                .map { snapshot -> snapshot.exists() }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(false)
+                }
+        )
+    }
+
+    fun observeAllPlayers(adminUserId: String): Flow<List<PlayerProfile>> = flow {
+        val uid = requireUserId()
+        require(uid == adminUserId) { "Usuario no coincide con la sesión actual." }
+        val path = "players"
+        emitAll(
+            db.collection("players")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(PlayerProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.displayName.lowercase() }
+                }
+                .catch { error ->
+                    handleStreamError(error, OperationType.LIST, path, uid)
+                }
+        )
     }
 
     fun observePlayerProfile(userId: String): Flow<PlayerProfile?> = flow {
@@ -150,17 +181,29 @@ class PachangasFcRepository(
             docPath = docRef.path
             val existingSnap = docRef.get().await()
             if (existingSnap.exists()) {
-                docRef.update(
-                    mapOf(
-                        "displayName" to cleanName,
-                        "preferredPositions" to positionCodes,
-                        "stats" to cleanStatsMap,
-                        "photoUrl" to cleanPhotoUrl,
-                        "avatarBase64" to cleanAvatarBase64,
-                        "notificationsEnabled" to notificationsEnabled,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
+                val isLocked = existingSnap.getBoolean("statsLocked") == true
+                val isCurrentUserAdmin = if (isLocked) {
+                    try {
+                        db.collection("admins").document(uid).get().await().exists()
+                    } catch (_: Exception) {
+                        false
+                    }
+                } else {
+                    false
+                }
+
+                val updates = mutableMapOf<String, Any>(
+                    "displayName" to cleanName,
+                    "preferredPositions" to positionCodes,
+                    "photoUrl" to cleanPhotoUrl,
+                    "avatarBase64" to cleanAvatarBase64,
+                    "notificationsEnabled" to notificationsEnabled,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                if (!isLocked || isCurrentUserAdmin) {
+                    updates["stats"] = cleanStatsMap
+                }
+                docRef.update(updates).await()
             } else {
                 docRef.set(
                     mapOf(
@@ -181,6 +224,84 @@ class PachangasFcRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminUpdatePlayerProfile(
+        targetUserId: String,
+        displayName: String,
+        preferredPositions: List<PlayerPosition>,
+        stats: PlayerStats,
+        statsLocked: Boolean,
+        clearPhoto: Boolean = false,
+    ): Result<Int> {
+        var docPath = "players/$targetUserId"
+        return try {
+            requireUserId()
+            require(targetUserId.isNotBlank()) { "ID de jugador inválido." }
+            val cleanName = displayName.trim()
+            require(cleanName.length in 2..40) { "El nombre debe tener entre 2 y 40 caracteres." }
+            val positionCodes = preferredPositions.map { it.code }.distinct().take(2)
+            require(positionCodes.isNotEmpty()) { "Selecciona al menos una posición principal." }
+            val cleanStatsMap = stats.sanitized().toMap()
+
+            val playerUpdates = mutableMapOf<String, Any>(
+                "displayName" to cleanName,
+                "preferredPositions" to positionCodes,
+                "stats" to cleanStatsMap,
+                "statsLocked" to statsLocked,
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            if (clearPhoto) {
+                playerUpdates["photoUrl"] = ""
+                playerUpdates["avatarBase64"] = ""
+            }
+
+            val docRef = db.collection("players").document(targetUserId)
+            docPath = docRef.path
+            docRef.update(playerUpdates).await()
+
+            var syncedCount = 0
+            try {
+                val convSnap = db.collection("convocatorias")
+                    .whereArrayContains("attendeeIds", targetUserId)
+                    .get()
+                    .await()
+
+                val activeConvs = convSnap.documents.filter { doc ->
+                    ConvocatoriaStatus.fromRaw(doc.getString("status")) != ConvocatoriaStatus.COMPLETED
+                }
+
+                val attUpdates = mutableMapOf<String, Any>(
+                    "displayName" to cleanName,
+                    "preferredPositions" to positionCodes,
+                    "stats" to cleanStatsMap,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                if (clearPhoto) {
+                    attUpdates["photoUrl"] = ""
+                    attUpdates["avatarBase64"] = ""
+                }
+
+                for (convDoc in activeConvs) {
+                    val attRef = convDoc.reference.collection("attendees").document(targetUserId)
+                    if (attRef.get().await().exists()) {
+                        attRef.update(attUpdates).await()
+                        syncedCount++
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("PachangasFcRepo", "No se pudieron sincronizar todas las convocatorias activas", e)
+            }
+
+            Result.success(syncedCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
     }

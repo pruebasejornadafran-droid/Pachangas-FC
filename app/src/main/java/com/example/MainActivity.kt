@@ -153,6 +153,8 @@ private fun AuthenticatedShell(
         factory = PachangasFcViewModel.factory(currentUserId)
     )
 
+    val isAdmin by viewModel.isAdminState.collectAsStateWithLifecycle()
+    val allPlayersState by viewModel.allPlayersState.collectAsStateWithLifecycle()
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val clubsState by viewModel.clubsState.collectAsStateWithLifecycle()
     val convocatoriasState by viewModel.convocatoriasState.collectAsStateWithLifecycle()
@@ -282,6 +284,7 @@ private fun AuthenticatedShell(
                             val convocatorias = (convocatoriasState as? UiState.Success)?.data.orEmpty()
                             val selectedConv = convocatorias.firstOrNull { it.id == selectedConvId } ?: convocatorias.firstOrNull()
                             val attendees = (attendeesState as? UiState.Success)?.data.orEmpty()
+                            val allPlayers = (allPlayersState as? UiState.Success)?.data.orEmpty()
                             val useRail = LocalConfiguration.current.screenWidthDp >= 600
 
                             Scaffold(
@@ -388,10 +391,15 @@ private fun AuthenticatedShell(
                                                 profile = profile,
                                                 clubs = clubs,
                                                 initialGooglePhotoUrl = defaultPhotoUrl,
+                                                isAdmin = isAdmin,
+                                                allPlayers = allPlayers,
                                                 isBusy = isBusy,
                                                 contentPadding = innerPadding,
                                                 onSaveProfile = { name, positions, notif, stats, photoUrl, avatarBase64 ->
                                                     viewModel.saveProfile(name, positions, notif, stats, photoUrl, avatarBase64)
+                                                },
+                                                onAdminUpdatePlayer = { targetUserId, name, positions, stats, statsLocked, clearPhoto ->
+                                                    viewModel.adminUpdatePlayer(targetUserId, name, positions, stats, statsLocked, clearPhoto)
                                                 },
                                                 onJoinClub = { code -> viewModel.joinClub(code) },
                                                 onTestNotification = {

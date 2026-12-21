@@ -24,18 +24,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -55,6 +60,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.FootballClub
 import com.example.model.PlayerPosition
@@ -425,9 +431,12 @@ fun ProfileTabScreen(
     profile: PlayerProfile,
     clubs: List<FootballClub>,
     initialGooglePhotoUrl: String = "",
+    isAdmin: Boolean = false,
+    allPlayers: List<PlayerProfile> = emptyList(),
     isBusy: Boolean,
     contentPadding: PaddingValues,
     onSaveProfile: (String, List<PlayerPosition>, Boolean, PlayerStats, String, String) -> Unit,
+    onAdminUpdatePlayer: (String, String, List<PlayerPosition>, PlayerStats, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
     onJoinClub: (String) -> Unit,
     onTestNotification: () -> Unit,
     onSignOut: () -> Unit,
@@ -445,6 +454,8 @@ fun ProfileTabScreen(
     var photoError by remember { mutableStateOf<String?>(null) }
     var notificationsEnabled by remember(profile.notificationsEnabled) { mutableStateOf(profile.notificationsEnabled) }
     var joinCode by remember { mutableStateOf("") }
+    var playerSearch by remember { mutableStateOf("") }
+    var editingPlayer by remember { mutableStateOf<PlayerProfile?>(null) }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
@@ -509,12 +520,18 @@ fun ProfileTabScreen(
                             photoUrl = profile.photoUrl,
                             size = 62.dp
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(profile.displayName, style = MaterialTheme.typography.titleLarge)
+                                Text(
+                                    text = profile.displayName,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
                                 OverallBadge(overall = profile.stats.calculateOverall())
                             }
                             val posText = profile.secondaryPosition()?.let {
@@ -525,6 +542,57 @@ fun ProfileTabScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (isAdmin) {
+                                    Surface(color = TurfLimeBright, shape = RoundedCornerShape(6.dp)) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.AdminPanelSettings,
+                                                contentDescription = null,
+                                                tint = PitchDeep,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "ADMIN",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = PitchDeep,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                                if (profile.statsLocked && !isAdmin) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Lock,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = "Medias fijadas",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Icon(Icons.Rounded.Badge, contentDescription = null, tint = PitchEmerald)
                     }
@@ -539,6 +607,121 @@ fun ProfileTabScreen(
                         MiniStatPill("REG", profile.stats.regate)
                         MiniStatPill("DEF", profile.stats.defensa)
                         MiniStatPill("FIS", profile.stats.fisico)
+                    }
+                }
+            }
+
+            // Admin panel (only visible to app admins)
+            if (isAdmin) {
+                val filteredPlayers = remember(allPlayers, playerSearch) {
+                    val query = playerSearch.trim().lowercase()
+                    if (query.isBlank()) allPlayers
+                    else allPlayers.filter { it.displayName.lowercase().contains(query) }
+                }
+
+                Card(
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null, tint = PitchEmerald)
+                            Text("Panel de administrador", style = MaterialTheme.typography.titleMedium)
+                        }
+                        Text(
+                            text = "${allPlayers.size} ficha(s) registradas. Corrige nombres, posiciones, medias, borra fotos o bloquea las notas de quien se pase.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (allPlayers.size > 5) {
+                            OutlinedTextField(
+                                value = playerSearch,
+                                onValueChange = { playerSearch = it },
+                                label = { Text("Buscar jugador") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (filteredPlayers.isEmpty()) {
+                            Text(
+                                text = "No hay fichas que coincidan.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            filteredPlayers.forEach { target ->
+                                val targetUid = target.userId.ifBlank { target.id }
+                                val isMe = targetUid == profile.userId.ifBlank { profile.id }
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        PlayerAvatar(
+                                            displayName = target.displayName,
+                                            avatarBase64 = target.avatarBase64,
+                                            photoUrl = target.photoUrl,
+                                            size = 38.dp
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isMe) "${target.displayName} (Tú)" else target.displayName,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                OverallBadge(overall = target.stats.calculateOverall())
+                                                if (target.statsLocked) {
+                                                    Icon(
+                                                        Icons.Rounded.Lock,
+                                                        contentDescription = "Notas bloqueadas",
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                }
+                                            }
+                                            val posSummary = target.secondaryPosition()?.let {
+                                                "${target.primaryPosition().code} · 2ª ${it.code}"
+                                            } ?: target.primaryPosition().code
+                                            Text(
+                                                text = posSummary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { editingPlayer = target },
+                                            enabled = !isBusy
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Edit,
+                                                contentDescription = "Editar ficha de ${target.displayName}",
+                                                tint = PitchEmerald
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -593,7 +776,8 @@ fun ProfileTabScreen(
 
                     PlayerStatsEditor(
                         stats = stats,
-                        onStatsChange = { stats = it }
+                        onStatsChange = { stats = it },
+                        enabled = !profile.statsLocked || isAdmin
                     )
 
                     Row(
@@ -765,6 +949,129 @@ fun ProfileTabScreen(
             }
         }
     }
+
+    editingPlayer?.let { target ->
+        AdminEditPlayerDialog(
+            player = target,
+            isBusy = isBusy,
+            onDismiss = { editingPlayer = null },
+            onSave = { newName, positions, newStats, locked, clearPhoto ->
+                val targetUid = target.userId.ifBlank { target.id }
+                onAdminUpdatePlayer(targetUid, newName, positions, newStats, locked, clearPhoto)
+                editingPlayer = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun AdminEditPlayerDialog(
+    player: PlayerProfile,
+    isBusy: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (String, List<PlayerPosition>, PlayerStats, Boolean, Boolean) -> Unit,
+) {
+    val playerKey = player.userId.ifBlank { player.id }
+    var name by remember(playerKey) { mutableStateOf(player.displayName) }
+    var primaryPos by remember(playerKey) { mutableStateOf(player.primaryPosition()) }
+    var secondaryPos by remember(playerKey) { mutableStateOf(player.secondaryPosition()) }
+    var stats by remember(playerKey) { mutableStateOf(player.stats.sanitized()) }
+    var statsLocked by remember(playerKey) { mutableStateOf(player.statsLocked) }
+    var clearPhoto by remember(playerKey) { mutableStateOf(false) }
+
+    val hasPhoto = player.avatarBase64.isNotBlank() || player.photoUrl.isNotBlank()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Editar ficha (Admin)") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    PlayerAvatar(
+                        displayName = name,
+                        avatarBase64 = if (clearPhoto) "" else player.avatarBase64,
+                        photoUrl = if (clearPhoto) "" else player.photoUrl,
+                        size = 48.dp
+                    )
+                    if (hasPhoto) {
+                        TextButton(onClick = { clearPhoto = !clearPhoto }) {
+                            Text(if (clearPhoto) "Restaurar foto" else "Quitar foto")
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { if (it.length <= 40) name = it },
+                    label = { Text("Nombre o apodo") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                DualPositionSelector(
+                    primary = primaryPos,
+                    secondary = secondaryPos,
+                    onPrimarySelected = { primaryPos = it },
+                    onSecondarySelected = { secondaryPos = it }
+                )
+
+                PlayerStatsEditor(
+                    stats = stats,
+                    onStatsChange = { stats = it },
+                    enabled = true
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Bloquear estadísticas", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Impide que este jugador modifique sus propias notas.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = statsLocked,
+                        onCheckedChange = { statsLocked = it }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        name,
+                        buildPositionList(primaryPos, secondaryPos),
+                        stats,
+                        statsLocked,
+                        clearPhoto
+                    )
+                },
+                enabled = name.trim().length >= 2 && !isBusy,
+                colors = ButtonDefaults.buttonColors(containerColor = PitchEmerald, contentColor = Color.White)
+            ) {
+                Text("Guardar ficha")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar")
+            }
+        }
+    )
 }
 
 @Composable

@@ -12,6 +12,7 @@ import com.example.model.FootballClub
 import com.example.model.MatchAttendee
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
+import com.example.model.PlayerStats
 import com.example.model.UiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -25,7 +26,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import com.example.model.PlayerStats
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PachangasFcViewModel(
@@ -41,6 +41,36 @@ class PachangasFcViewModel(
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    val isAdminState: StateFlow<Boolean> = repository.observeIsAdmin(currentUserId)
+        .catch { error ->
+            if (error is CancellationException) throw error
+            emit(false)
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = false
+        )
+
+    val allPlayersState: StateFlow<UiState<List<PlayerProfile>>> = isAdminState
+        .flatMapLatest { isAdmin ->
+            if (!isAdmin) {
+                flowOf<UiState<List<PlayerProfile>>>(UiState.Success(emptyList()))
+            } else {
+                repository.observeAllPlayers(currentUserId)
+                    .map<List<PlayerProfile>, UiState<List<PlayerProfile>>> { UiState.Success(it) }
+                    .catch { error ->
+                        if (error is CancellationException) throw error
+                        emit(unwrapError(error, "No se pudieron cargar las fichas de jugadores"))
+                    }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = UiState.Success(emptyList())
+        )
 
     val profileState: StateFlow<UiState<PlayerProfile?>> = repository.observePlayerProfile(currentUserId)
         .map<PlayerProfile?, UiState<PlayerProfile?>> { UiState.Success(it) }
@@ -145,6 +175,39 @@ class PachangasFcViewModel(
         }
     }
 
+    fun adminUpdatePlayer(
+        targetUserId: String,
+        displayName: String,
+        positions: List<PlayerPosition>,
+        stats: PlayerStats,
+        statsLocked: Boolean,
+        clearPhoto: Boolean = false,
+        onUpdated: () -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.adminUpdatePlayerProfile(
+                targetUserId = targetUserId,
+                displayName = displayName,
+                preferredPositions = positions,
+                stats = stats,
+                statsLocked = statsLocked,
+                clearPhoto = clearPhoto,
+            )
+            _isBusy.value = false
+            result.onSuccess { syncedCount ->
+                _actionMessage.value = if (syncedCount > 0) {
+                    "Ficha de $displayName actualizada (sincronizada en $syncedCount partido(s) activo(s))"
+                } else {
+                    "Ficha de $displayName actualizada"
+                }
+                onUpdated()
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "Error al actualizar la ficha"
+            }
+        }
+    }
+
     fun createClub(name: String, onCreated: (FootballClub) -> Unit = {}) {
         viewModelScope.launch {
             _isBusy.value = true
@@ -231,7 +294,10 @@ class PachangasFcViewModel(
             )
             _isBusy.value = false
             result.onSuccess {
-                val posLabel = listOfNotNull(primaryPosition.code, secondaryPosition?.takeIf { it != primaryPosition }?.code).joinToString("/")
+                val posLabel = listOfNotNull(
+                    primaryPosition.code,
+                    secondaryPosition?.takeIf { it != primaryPosition }?.code
+                ).joinToString("/")
                 _actionMessage.value = "$name añadido como suplente ($posLabel · Media $estimatedOverall)"
                 onAdded()
             }.onFailure { err ->

@@ -11,6 +11,10 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -83,6 +87,7 @@ service cloud.firestore {
              isValidPositionList(data.preferredPositions) &&
              (!('clubId' in data) || (data.clubId is string && isValidId(data.clubId))) &&
              (!('stats' in data) || isValidStats(data.stats)) &&
+             (!('statsLocked' in data) || data.statsLocked is bool) &&
              (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl)) &&
              (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64)) &&
              data.notificationsEnabled is bool;
@@ -148,16 +153,23 @@ service cloud.firestore {
              data.attendanceStatus in ['CONFIRMED', 'DECLINED'];
     }
 
-    // 1. Player profiles (owner-isolated, no PII stored)
+    // 0. App administrators (only manageable from Firebase Console)
+    match /admins/{userId} {
+      allow get: if isSignedIn() && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+
+    // 1. Player profiles (owner + app admins)
     match /players/{userId} {
-      allow get, list: if isSignedIn() && request.auth.uid == userId;
+      allow get, list: if isSignedIn() && (request.auth.uid == userId || isAdmin());
 
       allow create: if isSignedIn() &&
                        isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'preferredPositions', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'stats', 'photoUrl', 'avatarBase64', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'stats', 'statsLocked', 'photoUrl', 'avatarBase64', 'createdAt', 'updatedAt']) &&
+                       (!('statsLocked' in incoming()) || incoming().statsLocked == false) &&
                        incoming().createdAt is timestamp &&
                        incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp &&
@@ -166,13 +178,24 @@ service cloud.firestore {
 
       allow update: if isSignedIn() &&
                        isValidId(userId) &&
-                       request.auth.uid == userId &&
                        isValidPlayer(incoming()) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp &&
                        incoming().updatedAt <= request.time &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'stats', 'photoUrl', 'avatarBase64', 'updatedAt']);
+                       (
+                         // Owner edits own profile (cannot modify statsLocked, and cannot edit stats if locked unless admin)
+                         (request.auth.uid == userId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'stats', 'photoUrl', 'avatarBase64', 'updatedAt']) &&
+                          (
+                            isAdmin() ||
+                            existing().get('statsLocked', false) == false ||
+                            !incoming().diff(existing()).affectedKeys().hasAny(['stats'])
+                          )) ||
+                         // Admin edits any player's sheet (including locking stats or clearing photo)
+                         (isAdmin() &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'stats', 'statsLocked', 'photoUrl', 'avatarBase64', 'updatedAt']))
+                       );
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
@@ -233,9 +256,10 @@ service cloud.firestore {
     match /convocatorias/{convocatoriaId} {
       allow get: if isSignedIn() &&
                     isValidId(convocatoriaId) &&
-                    (request.auth.uid in existing().memberUids ||
+                    (isAdmin() ||
+                     request.auth.uid in existing().memberUids ||
                      request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids);
-      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+      allow list: if isSignedIn() && (isAdmin() || request.auth.uid in resource.data.memberUids);
 
       allow create: if isSignedIn() &&
                        isValidId(convocatoriaId) &&
@@ -287,10 +311,11 @@ service cloud.firestore {
                       isValidId(attendeeId) &&
                       (
                         resource == null ||
+                        isAdmin() ||
                         request.auth.uid in existing().memberUids ||
                         request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids
                       );
-        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow list: if isSignedIn() && (isAdmin() || request.auth.uid in resource.data.memberUids);
 
         allow create: if isSignedIn() &&
                          isValidId(convocatoriaId) &&
@@ -330,6 +355,8 @@ service cloud.firestore {
                             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'stats', 'photoUrl', 'avatarBase64', 'attendanceStatus', 'updatedAt'])) ||
                            (existing().guest == true &&
                             request.auth.uid in existing().memberUids &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'stats', 'photoUrl', 'avatarBase64', 'attendanceStatus', 'updatedAt'])) ||
+                           (isAdmin() &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'stats', 'photoUrl', 'avatarBase64', 'attendanceStatus', 'updatedAt'])) ||
                            (!(request.auth.uid in existing().memberUids) &&
                             request.auth.uid in incoming().memberUids &&

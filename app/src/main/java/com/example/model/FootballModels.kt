@@ -98,6 +98,7 @@ data class PlayerProfile(
     val displayName: String = "",
     val preferredPositions: List<String> = listOf(PlayerPosition.MED.code),
     val stats: PlayerStats = PlayerStats(),
+    val statsLocked: Boolean = false,
     val photoUrl: String = "",
     val avatarBase64: String = "",
     val clubId: String? = null,
