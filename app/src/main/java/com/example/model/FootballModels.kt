@@ -5,6 +5,7 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
+import kotlin.math.roundToInt
 
 enum class PlayerPosition(
     val code: String,
@@ -45,16 +46,73 @@ enum class AttendanceStatus {
 
 @Keep
 @IgnoreExtraProperties
+data class PlayerStats(
+    val ritmo: Int = 60,
+    val tiro: Int = 60,
+    val pase: Int = 60,
+    val regate: Int = 60,
+    val defensa: Int = 60,
+    val fisico: Int = 60,
+) {
+    fun sanitized(): PlayerStats = PlayerStats(
+        ritmo = ritmo.coerceIn(1, 99),
+        tiro = tiro.coerceIn(1, 99),
+        pase = pase.coerceIn(1, 99),
+        regate = regate.coerceIn(1, 99),
+        defensa = defensa.coerceIn(1, 99),
+        fisico = fisico.coerceIn(1, 99),
+    )
+
+    fun calculateOverall(): Int {
+        val s = sanitized()
+        return ((s.ritmo + s.tiro + s.pase + s.regate + s.defensa + s.fisico) / 6.0)
+            .roundToInt()
+            .coerceIn(1, 99)
+    }
+
+    fun toMap(): Map<String, Any> {
+        val s = sanitized()
+        return mapOf(
+            "ritmo" to s.ritmo,
+            "tiro" to s.tiro,
+            "pase" to s.pase,
+            "regate" to s.regate,
+            "defensa" to s.defensa,
+            "fisico" to s.fisico,
+        )
+    }
+
+    companion object {
+        fun uniform(value: Int): PlayerStats {
+            val v = value.coerceIn(1, 99)
+            return PlayerStats(v, v, v, v, v, v)
+        }
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
 data class PlayerProfile(
     @DocumentId val id: String = "",
     val userId: String = "",
     val displayName: String = "",
     val preferredPositions: List<String> = listOf(PlayerPosition.MED.code),
+    val stats: PlayerStats = PlayerStats(),
+    val photoUrl: String = "",
+    val avatarBase64: String = "",
     val clubId: String? = null,
     val notificationsEnabled: Boolean = true,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
-)
+) {
+    fun primaryPosition(): PlayerPosition =
+        PlayerPosition.fromCode(preferredPositions.firstOrNull())
+
+    fun secondaryPosition(): PlayerPosition? =
+        preferredPositions.getOrNull(1)
+            ?.let { PlayerPosition.fromCode(it) }
+            ?.takeIf { it != primaryPosition() }
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -78,6 +136,7 @@ data class TeamSlot(
     val preferredPositions: List<String> = emptyList(),
     val guest: Boolean = false,
     val naturalPosition: Boolean = true,
+    val overall: Int = 60,
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "playerId" to playerId,
@@ -86,6 +145,7 @@ data class TeamSlot(
         "preferredPositions" to preferredPositions,
         "guest" to guest,
         "naturalPosition" to naturalPosition,
+        "overall" to overall.coerceIn(1, 99),
     )
 }
 
@@ -119,6 +179,9 @@ data class MatchAttendee(
     val memberUids: List<String> = emptyList(),
     val displayName: String = "",
     val preferredPositions: List<String> = listOf(PlayerPosition.MED.code),
+    val stats: PlayerStats = PlayerStats(),
+    val photoUrl: String = "",
+    val avatarBase64: String = "",
     val guest: Boolean = false,
     val attendanceStatus: String = AttendanceStatus.CONFIRMED.name,
     @ServerTimestamp val createdAt: Timestamp? = null,
@@ -128,5 +191,5 @@ data class MatchAttendee(
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
     data class Success<T>(val data: T) : UiState<T>
-    data class Error(val message: String) : UiState<Nothing>
+    data class Error(message: String) : UiState<Nothing>
 }

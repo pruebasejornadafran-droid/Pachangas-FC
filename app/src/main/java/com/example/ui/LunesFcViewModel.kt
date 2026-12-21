@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import com.example.model.PlayerStats
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PachangasFcViewModel(
@@ -119,11 +120,21 @@ class PachangasFcViewModel(
         displayName: String,
         positions: List<PlayerPosition>,
         notificationsEnabled: Boolean,
+        stats: PlayerStats = PlayerStats(),
+        photoUrl: String = "",
+        avatarBase64: String = "",
         onSaved: () -> Unit = {},
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.savePlayerProfile(displayName, positions, notificationsEnabled)
+            val result = repository.savePlayerProfile(
+                displayName = displayName,
+                preferredPositions = positions,
+                notificationsEnabled = notificationsEnabled,
+                stats = stats,
+                photoUrl = photoUrl,
+                avatarBase64 = avatarBase64,
+            )
             _isBusy.value = false
             result.onSuccess {
                 _actionMessage.value = "Perfil guardado"
@@ -204,15 +215,24 @@ class PachangasFcViewModel(
     fun addManualSubstitute(
         convocatoria: Convocatoria,
         name: String,
-        position: PlayerPosition,
+        primaryPosition: PlayerPosition,
+        secondaryPosition: PlayerPosition? = null,
+        estimatedOverall: Int = 60,
         onAdded: () -> Unit = {},
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.addManualSubstitute(convocatoria, name, position)
+            val result = repository.addManualSubstitute(
+                convocatoria = convocatoria,
+                substituteName = name,
+                primaryPosition = primaryPosition,
+                secondaryPosition = secondaryPosition,
+                estimatedOverall = estimatedOverall,
+            )
             _isBusy.value = false
             result.onSuccess {
-                _actionMessage.value = "$name añadido como suplente (${position.code})"
+                val posLabel = listOfNotNull(primaryPosition.code, secondaryPosition?.takeIf { it != primaryPosition }?.code).joinToString("/")
+                _actionMessage.value = "$name añadido como suplente ($posLabel · Media $estimatedOverall)"
                 onAdded()
             }.onFailure { err ->
                 _actionMessage.value = err.localizedMessage ?: "Error al añadir suplente"
@@ -233,16 +253,28 @@ class PachangasFcViewModel(
         }
     }
 
-    fun generateRandomTeams(convocatoria: Convocatoria, attendees: List<MatchAttendee>) {
+    fun generateRandomTeams(
+        convocatoria: Convocatoria,
+        attendees: List<MatchAttendee>,
+        balanceByRating: Boolean = false,
+    ) {
         viewModelScope.launch {
             try {
                 val minRequired = convocatoria.minPlayers.toInt().coerceAtLeast(2)
-                val teams = TeamGenerator.generateRandomTeams(attendees, minPlayers = minRequired)
+                val teams = TeamGenerator.generateRandomTeams(
+                    attendees = attendees,
+                    minPlayers = minRequired,
+                    balanceByRating = balanceByRating,
+                )
                 _isBusy.value = true
                 val result = repository.saveGeneratedTeams(convocatoria.id, teams)
                 _isBusy.value = false
                 result.onSuccess {
-                    _actionMessage.value = "¡Equipos sorteados aleatoriamente por posición!"
+                    _actionMessage.value = if (balanceByRating) {
+                        "¡Equipos equilibrados por posición y media!"
+                    } else {
+                        "¡Equipos sorteados aleatoriamente por posición!"
+                    }
                 }.onFailure { err ->
                     _actionMessage.value = err.localizedMessage ?: "Error al guardar los equipos"
                 }

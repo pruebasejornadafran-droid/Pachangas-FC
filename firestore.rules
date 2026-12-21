@@ -49,6 +49,30 @@ service cloud.firestore {
              (team.size() == 0 || team[0] is map);
     }
 
+    function isValidStatValue(v) {
+      return v is int && v >= 1 && v <= 99;
+    }
+
+    function isValidStats(stats) {
+      return stats is map &&
+             stats.keys().hasAll(['ritmo', 'tiro', 'pase', 'regate', 'defensa', 'fisico']) &&
+             stats.keys().hasOnly(['ritmo', 'tiro', 'pase', 'regate', 'defensa', 'fisico']) &&
+             isValidStatValue(stats.ritmo) &&
+             isValidStatValue(stats.tiro) &&
+             isValidStatValue(stats.pase) &&
+             isValidStatValue(stats.regate) &&
+             isValidStatValue(stats.defensa) &&
+             isValidStatValue(stats.fisico);
+    }
+
+    function isValidPhotoUrl(url) {
+      return url is string && url.size() <= 500;
+    }
+
+    function isValidAvatarBase64(b64) {
+      return b64 is string && b64.size() <= 45000;
+    }
+
     function isValidPlayer(data) {
       return data.userId is string &&
              data.userId.size() >= 1 &&
@@ -58,7 +82,10 @@ service cloud.firestore {
              data.displayName.size() <= 40 &&
              isValidPositionList(data.preferredPositions) &&
              (!('clubId' in data) || (data.clubId is string && isValidId(data.clubId))) &&
-             data.notificationsEnabled is bool;
+             data.notificationsEnabled is bool
+             && (!('stats' in data) || isValidStats(data.stats))
+             && (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl))
+             && (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64));
     }
 
     function isValidClub(data) {
@@ -115,7 +142,10 @@ service cloud.firestore {
              data.displayName.size() <= 40 &&
              isValidPositionList(data.preferredPositions) &&
              data.guest is bool &&
-             data.attendanceStatus in ['CONFIRMED', 'DECLINED'];
+             data.attendanceStatus in ['CONFIRMED', 'DECLINED']
+             && (!('stats' in data) || isValidStats(data.stats))
+             && (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl))
+             && (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64));;
     }
 
     // 1. Player profiles (owner-isolated, no PII stored)
@@ -127,7 +157,7 @@ service cloud.firestore {
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'preferredPositions', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'createdAt', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64']) &&
                        incoming().createdAt is timestamp &&
                        incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp &&
@@ -142,7 +172,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp &&
                        incoming().updatedAt <= request.time &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64']);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
@@ -274,7 +304,7 @@ service cloud.firestore {
                            (incoming().guest == true && incoming().userId == '' && incoming().attendanceStatus == 'CONFIRMED')
                          ) &&
                          incoming().keys().hasAll(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64']) &&
                          incoming().createdAt is timestamp &&
                          incoming().createdAt <= request.time &&
                          incoming().updatedAt is timestamp &&
@@ -297,10 +327,10 @@ service cloud.firestore {
                          (
                            (existing().guest == false &&
                             existing().userId == request.auth.uid &&
-                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt'])) ||
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64'])) ||
                            (existing().guest == true &&
                             request.auth.uid in existing().memberUids &&
-                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt'])) ||
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64'])) ||
                            (!(request.auth.uid in existing().memberUids) &&
                             request.auth.uid in incoming().memberUids &&
                             incoming().memberUids.hasAll(existing().memberUids) &&

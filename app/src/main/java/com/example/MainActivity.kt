@@ -1,13 +1,5 @@
 package com.example
 
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.credentials.CredentialManager
-import com.example.ui.auth.AuthScreen
-import com.example.ui.auth.signOut
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -38,10 +30,12 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,12 +44,15 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.ConvocatoriaStatus
 import com.example.model.UiState
 import com.example.notifications.NotificationHelper
 import com.example.ui.PachangasFcViewModel
+import com.example.ui.auth.AuthScreen
+import com.example.ui.auth.signOut
 import com.example.ui.components.formatMatchDate
 import com.example.ui.screens.ClubOnboardingScreen
 import com.example.ui.screens.ConvocatoriasScreen
@@ -63,8 +60,9 @@ import com.example.ui.screens.OnboardingProfileScreen
 import com.example.ui.screens.ProfileTabScreen
 import com.example.ui.screens.TeamsScreen
 import com.example.ui.theme.PachangasFcTheme
-
-private const val LOCAL_USER_ID = "local-player-1"
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
 
 private enum class MainTab(val label: String) {
     CONVOCATORIAS("Partidos"),
@@ -132,6 +130,7 @@ fun AppContent(
         AuthenticatedShell(
             currentUserId = user.uid,
             defaultDisplayName = user.displayName.orEmpty(),
+            defaultPhotoUrl = user.photoUrl?.toString().orEmpty(),
             deepLinkConvocatoriaId = deepLinkConvocatoriaId,
             onConsumeDeepLink = onConsumeDeepLink,
         )
@@ -142,6 +141,7 @@ fun AppContent(
 private fun AuthenticatedShell(
     currentUserId: String,
     defaultDisplayName: String,
+    defaultPhotoUrl: String,
     deepLinkConvocatoriaId: String?,
     onConsumeDeepLink: () -> Unit,
 ) {
@@ -235,9 +235,10 @@ private fun AuthenticatedShell(
                     Box(modifier = Modifier.padding(padding)) {
                         OnboardingProfileScreen(
                             initialName = defaultDisplayName,
+                            initialPhotoUrl = defaultPhotoUrl,
                             isBusy = isBusy,
-                            onSaveProfile = { name, positions, notif ->
-                                viewModel.saveProfile(name, positions, notif)
+                            onSaveProfile = { name, positions, notif, stats, photoUrl, avatarBase64 ->
+                                viewModel.saveProfile(name, positions, notif, stats, photoUrl, avatarBase64)
                             },
                             onSignOut = handleSignOut
                         )
@@ -347,14 +348,14 @@ private fun AuthenticatedShell(
                                                 onConfirmAttendance = { conv, confirming ->
                                                     viewModel.confirmAttendance(conv, profile, confirming)
                                                 },
-                                                onAddSubstitute = { conv, subName, pos ->
-                                                    viewModel.addManualSubstitute(conv, subName, pos)
+                                                onAddSubstitute = { conv, subName, primaryPos, secondaryPos, estimatedOverall ->
+                                                    viewModel.addManualSubstitute(conv, subName, primaryPos, secondaryPos, estimatedOverall)
                                                 },
                                                 onRemoveAttendee = { convId, attId ->
                                                     viewModel.removeAttendee(convId, attId)
                                                 },
-                                                onGenerateTeams = { conv, attList ->
-                                                    viewModel.generateRandomTeams(conv, attList)
+                                                onGenerateTeams = { conv, attList, balanceByRating ->
+                                                    viewModel.generateRandomTeams(conv, attList, balanceByRating)
                                                     currentTab = MainTab.EQUIPOS
                                                 },
                                                 onTriggerNotification = { conv ->
@@ -373,8 +374,8 @@ private fun AuthenticatedShell(
                                                 attendees = attendees,
                                                 isBusy = isBusy,
                                                 contentPadding = innerPadding,
-                                                onGenerateTeams = { conv, attList ->
-                                                    viewModel.generateRandomTeams(conv, attList)
+                                                onGenerateTeams = { conv, attList, balanceByRating ->
+                                                    viewModel.generateRandomTeams(conv, attList, balanceByRating)
                                                 },
                                                 onMarkCompleted = { convId ->
                                                     viewModel.markCompleted(convId)
@@ -386,10 +387,11 @@ private fun AuthenticatedShell(
                                             ProfileTabScreen(
                                                 profile = profile,
                                                 clubs = clubs,
+                                                initialGooglePhotoUrl = defaultPhotoUrl,
                                                 isBusy = isBusy,
                                                 contentPadding = innerPadding,
-                                                onSaveProfile = { name, positions, notif ->
-                                                    viewModel.saveProfile(name, positions, notif)
+                                                onSaveProfile = { name, positions, notif, stats, photoUrl, avatarBase64 ->
+                                                    viewModel.saveProfile(name, positions, notif, stats, photoUrl, avatarBase64)
                                                 },
                                                 onJoinClub = { code -> viewModel.joinClub(code) },
                                                 onTestNotification = {

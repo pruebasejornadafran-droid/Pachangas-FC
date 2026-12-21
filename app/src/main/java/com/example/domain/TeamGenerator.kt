@@ -4,6 +4,7 @@ import com.example.model.AttendanceStatus
 import com.example.model.MatchAttendee
 import com.example.model.PlayerPosition
 import com.example.model.TeamSlot
+import kotlin.math.abs
 import kotlin.random.Random
 
 data class GeneratedTeams(
@@ -14,19 +15,21 @@ data class GeneratedTeams(
 object TeamGenerator {
 
     /**
-     * Randomly generates two balanced teams from confirmed players, assigning
-     * players to each position (POR, DEF, MED, DEL) based on their preferred positions.
+     * Genera dos equipos priorizando primero la posición principal (índice 0),
+     * después la secundaria (índice 1+) y por último comodines fuera de posición.
+     * Si balanceByRating = true, nivela además la suma de medias entre ambos equipos.
      */
     fun generateRandomTeams(
         attendees: List<MatchAttendee>,
         minPlayers: Int = 14,
         random: Random = Random.Default,
+        balanceByRating: Boolean = false,
     ): GeneratedTeams {
         val confirmed = attendees.filter {
             AttendanceStatus.fromRaw(it.attendanceStatus) == AttendanceStatus.CONFIRMED
         }
         require(confirmed.size >= minPlayers) {
-            "Se necesitan al menos $minPlayers jugadores confirmados (actual: ${confirmed.size})."
+            "Se necesitan al menos $minPlayers jugadores confirmados (actual:${confirmed.size})."
         }
 
         val pool = confirmed.shuffled(random).toMutableList()
@@ -40,17 +43,38 @@ object TeamGenerator {
         val teamA = mutableListOf<TeamSlot>()
         val teamB = mutableListOf<TeamSlot>()
 
-        // Interleave slot filling (POR first, then DEF, MED, DEL) so both teams get equal priority
         val maxSlots = maxOf(slotsA.size, slotsB.size)
         for (index in 0 until maxSlots) {
-            if (index < slotsA.size && pool.isNotEmpty()) {
-                val pos = slotsA[index]
-                teamA += pickBestPlayerForPosition(pool, pos, random)
+            val needA = index < slotsA.size && pool.isNotEmpty()
+            val needB = index < slotsB.size && pool.isNotEmpty()
+
+            val aFirst = if (balanceByRating && needA && needB) {
+                val sumA = teamA.sumOf { it.overall }
+                val sumB = teamB.sumOf { it.overall }
+                if (sumA == sumB) random.nextBoolean() else sumA < sumB
+            } else {
+                true
             }
-            if (index < slotsB.size && pool.isNotEmpty()) {
-                val pos = slotsB[index]
-                teamB += pickBestPlayerForPosition(pool, pos, random)
+
+            if (aFirst) {
+                if (needA && pool.isNotEmpty()) {
+                    teamA += pickBestPlayerForPosition(pool, slotsA[index], random, balanceByRating)
+                }
+                if (needB && pool.isNotEmpty()) {
+                    teamB += pickBestPlayerForPosition(pool, slotsB[index], random, balanceByRating)
+                }
+            } else {
+                if (needB && pool.isNotEmpty()) {
+                    teamB += pickBestPlayerForPosition(pool, slotsB[index], random, balanceByRating)
+                }
+                if (needA && pool.isNotEmpty()) {
+                    teamA += pickBestPlayerForPosition(pool, slotsA[index], random, balanceByRating)
+                }
             }
+        }
+
+        if (balanceByRating) {
+            balanceTeamsBySamePositionSwaps(teamA, teamB)
         }
 
         val positionOrder = listOf("POR", "DEF", "MED", "DEL")
@@ -63,11 +87,9 @@ object TeamGenerator {
     private fun buildPositionTemplate(teamSize: Int): List<PlayerPosition> {
         if (teamSize <= 0) return emptyList()
         val result = mutableListOf<PlayerPosition>()
-        // 1 Goalkeeper
         result += PlayerPosition.POR
         if (teamSize == 1) return result
 
-        // Standard 7v7 base: 1 POR, 2 DEF, 2 MED, 2 DEL; scales cleanly for larger rosters
         val cycle = listOf(
             PlayerPosition.DEF,
             PlayerPosition.MED,
@@ -91,24 +113,36 @@ object TeamGenerator {
         pool: MutableList<MatchAttendee>,
         position: PlayerPosition,
         random: Random,
+        balanceByRating: Boolean,
     ): TeamSlot {
-        // 1. Prefer specialists who have this position and fewer total preferred positions
-        val matching = pool.filter { attendee ->
-            attendee.preferredPositions.any { it.equals(position.code, ignoreCase = true) }
+        val primaryMatches = pool.filter { attendee ->
+            attendee.preferredPositions.firstOrNull().equals(position.code, ignoreCase = true)
+        }
+        val secondaryMatches = if (primaryMatches.isEmpty()) {
+            pool.filter { attendee ->
+                attendee.preferredPositions.drop(1).any { it.equals(position.code, ignoreCase = true) }
+            }
+        } else {
+            emptyList()
         }
 
-        val chosen: MatchAttendee
-        val isNatural: Boolean
-        if (matching.isNotEmpty()) {
-            // Sort by fewest preferred positions so single-position goalkeepers/strikers get priority,
-            // while keeping random tie-breaking from initial shuffle.
-            val minFlex = matching.minOf { it.preferredPositions.size }
-            val topCandidates = matching.filter { it.preferredPositions.size == minFlex }
-            chosen = topCandidates[random.nextInt(topCandidates.size)]
-            isNatural = true
+        val tier = when {
+            primaryMatches.isNotEmpty() -> primaryMatches
+            secondaryMatches.isNotEmpty() -> secondaryMatches
+            else -> pool
+        }
+        val isNatural = primaryMatches.isNotEmpty() || secondaryMatches.isNotEmpty()
+
+        val chosen = if (balanceByRating) {
+            val maxRating = tier.maxOf { it.stats.calculateOverall() }
+            val top = tier.filter { it.stats.calculateOverall() == maxRating }
+            top[random.nextInt(top.size)]
+        } else if (isNatural) {
+            val minFlex = tier.minOf { it.preferredPositions.size }
+            val topCandidates = tier.filter { it.preferredPositions.size == minFlex }
+            topCandidates[random.nextInt(topCandidates.size)]
         } else {
-            chosen = pool[random.nextInt(pool.size)]
-            isNatural = false
+            tier[random.nextInt(tier.size)]
         }
 
         pool.remove(chosen)
@@ -119,6 +153,44 @@ object TeamGenerator {
             preferredPositions = chosen.preferredPositions,
             guest = chosen.guest,
             naturalPosition = isNatural,
+            overall = chosen.stats.calculateOverall(),
         )
+    }
+
+    private fun balanceTeamsBySamePositionSwaps(
+        teamA: MutableList<TeamSlot>,
+        teamB: MutableList<TeamSlot>,
+    ) {
+        var improved = true
+        while (improved) {
+            improved = false
+            val sumA = teamA.sumOf { it.overall }
+            val sumB = teamB.sumOf { it.overall }
+            val currentDiff = abs(sumA - sumB)
+            if (currentDiff <= 1) break
+
+            var bestI = -1
+            var bestJ = -1
+            var bestDiff = currentDiff
+
+            for (i in teamA.indices) {
+                for (j in teamB.indices) {
+                    if (teamA[i].assignedPosition != teamB[j].assignedPosition) continue
+                    val newDiff = abs((sumA - teamA[i].overall + teamB[j].overall) - (sumB - teamB[j].overall + teamA[i].overall))
+                    if (newDiff < bestDiff) {
+                        bestDiff = newDiff
+                        bestI = i
+                        bestJ = j
+                    }
+                }
+            }
+
+            if (bestI != -1 && bestJ != -1) {
+                val tmp = teamA[bestI]
+                teamA[bestI] = teamB[bestJ]
+                teamB[bestJ] = tmp
+                improved = true
+            }
+        }
     }
 }

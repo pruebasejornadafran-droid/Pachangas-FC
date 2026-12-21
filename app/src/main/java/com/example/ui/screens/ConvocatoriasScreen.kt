@@ -7,7 +7,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,13 +48,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,8 +81,10 @@ import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
 import com.example.notifications.NotificationHelper
 import com.example.ui.components.AttendanceProgressBar
+import com.example.ui.components.DualPositionSelector
+import com.example.ui.components.OverallBadge
+import com.example.ui.components.PlayerAvatar
 import com.example.ui.components.PositionBadge
-import com.example.ui.components.PositionSelectorChips
 import com.example.ui.components.formatMatchDate
 import com.example.ui.components.nextMondayEpochMs
 import com.example.ui.theme.MatchRed
@@ -90,6 +92,7 @@ import com.example.ui.theme.PitchDeep
 import com.example.ui.theme.PitchEmerald
 import com.example.ui.theme.TurfLimeBright
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 @Composable
 fun ConvocatoriasScreen(
@@ -104,14 +107,15 @@ fun ConvocatoriasScreen(
     onSelectConvocatoria: (String) -> Unit,
     onCreateConvocatoria: (FootballClub, String, String, Long, Int) -> Unit,
     onConfirmAttendance: (Convocatoria, Boolean) -> Unit,
-    onAddSubstitute: (Convocatoria, String, PlayerPosition) -> Unit,
+    onAddSubstitute: (Convocatoria, String, PlayerPosition, PlayerPosition?, Int) -> Unit,
     onRemoveAttendee: (String, String) -> Unit,
-    onGenerateTeams: (Convocatoria, List<MatchAttendee>) -> Unit,
+    onGenerateTeams: (Convocatoria, List<MatchAttendee>, Boolean) -> Unit,
     onTriggerNotification: (Convocatoria) -> Unit,
 ) {
     val context = LocalContext.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var showSubstituteDialog by remember { mutableStateOf(false) }
+    var balanceByRating by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -145,7 +149,6 @@ fun ConvocatoriasScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Club Header & Quick Actions
             item {
                 if (activeClub != null) {
                     ClubBannerCard(
@@ -165,7 +168,6 @@ fun ConvocatoriasScreen(
                 }
             }
 
-            // Notification permission banner if missing on API 33+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !NotificationHelper.hasNotificationPermission(context)
             ) {
@@ -208,12 +210,9 @@ fun ConvocatoriasScreen(
                 }
             }
 
-            // Convocatoria switcher if more than 1
             if (convocatorias.size > 1) {
                 item {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(convocatorias, key = { it.id }) { conv ->
                             val selected = conv.id == selectedConvocatoria?.id
                             FilterChip(
@@ -229,9 +228,7 @@ fun ConvocatoriasScreen(
 
             if (selectedConvocatoria == null) {
                 item {
-                    EmptyConvocatoriaCard(
-                        onCreateClick = { showCreateDialog = true }
-                    )
+                    EmptyConvocatoriaCard(onCreateClick = { showCreateDialog = true })
                 }
             } else {
                 val convStatus = ConvocatoriaStatus.fromRaw(selectedConvocatoria.status)
@@ -239,7 +236,6 @@ fun ConvocatoriasScreen(
                 val minRequired = selectedConvocatoria.minPlayers.toInt().coerceAtLeast(2)
                 val canGenerateTeams = confirmedAttendees.size >= minRequired && !isCompleted
 
-                // Main Match Convocatoria Card
                 item {
                     ConvocatoriaHeroCard(
                         convocatoria = selectedConvocatoria,
@@ -261,7 +257,6 @@ fun ConvocatoriasScreen(
                     )
                 }
 
-                // Team Draw + Manual Substitute Action Bar
                 item {
                     Card(
                         shape = RoundedCornerShape(22.dp),
@@ -285,13 +280,33 @@ fun ConvocatoriasScreen(
                             )
                             Text(
                                 text = if (canGenerateTeams) {
-                                    "Se elegirán al azar jugadores de entre los confirmados cubriendo portería, defensa, centro y delantera."
+                                    "Se priorizará la posición principal y se usará la secundaria como comodín."
                                 } else {
-                                    "Si algún colega viene sin descargar la app, añádelo manualmente con su nombre y posición."
+                                    "Si algún colega viene sin descargar la app, añádelo manualmente con sus posiciones y media estimada."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Equilibrar por media", style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        text = if (balanceByRating) "Nivela las notas medias de ambos equipos."
+                                        else "Solo aleatorio por posición principal y secundaria.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = balanceByRating,
+                                    onCheckedChange = { balanceByRating = it },
+                                    enabled = !isCompleted && !isBusy
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -310,7 +325,7 @@ fun ConvocatoriasScreen(
                                     Text("Suplente", maxLines = 1)
                                 }
                                 Button(
-                                    onClick = { onGenerateTeams(selectedConvocatoria, attendees) },
+                                    onClick = { onGenerateTeams(selectedConvocatoria, attendees, balanceByRating) },
                                     enabled = canGenerateTeams && !isBusy,
                                     shape = RoundedCornerShape(14.dp),
                                     colors = ButtonDefaults.buttonColors(
@@ -334,7 +349,6 @@ fun ConvocatoriasScreen(
                     }
                 }
 
-                // Confirmed Players Roster Header
                 item {
                     Row(
                         modifier = Modifier
@@ -421,8 +435,8 @@ fun ConvocatoriasScreen(
     if (showSubstituteDialog && selectedConvocatoria != null) {
         AddSubstituteDialog(
             onDismiss = { showSubstituteDialog = false },
-            onAdd = { name, pos ->
-                onAddSubstitute(selectedConvocatoria, name, pos)
+            onAdd = { name, primaryPos, secondaryPos, estimatedOverall ->
+                onAddSubstitute(selectedConvocatoria, name, primaryPos, secondaryPos, estimatedOverall)
                 showSubstituteDialog = false
             }
         )
@@ -748,23 +762,16 @@ private fun AttendeeRowCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (attendee.guest) MaterialTheme.colorScheme.tertiaryContainer
-                        else MaterialTheme.colorScheme.primaryContainer
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = attendee.displayName.trim().take(2).uppercase().ifEmpty { "?" },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (attendee.guest) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+            PlayerAvatar(
+                displayName = attendee.displayName,
+                avatarBase64 = attendee.avatarBase64,
+                photoUrl = attendee.photoUrl,
+                size = 42.dp,
+                containerColor = if (attendee.guest) MaterialTheme.colorScheme.tertiaryContainer
+                else MaterialTheme.colorScheme.primaryContainer,
+                contentColor = if (attendee.guest) MaterialTheme.colorScheme.onTertiaryContainer
+                else MaterialTheme.colorScheme.onPrimaryContainer
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -774,15 +781,17 @@ private fun AttendeeRowCard(
                         text = if (isMe) "${attendee.displayName} (Tú)" else attendee.displayName,
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    OverallBadge(overall = attendee.stats.calculateOverall())
                     if (attendee.guest) {
                         Surface(
                             color = MaterialTheme.colorScheme.tertiaryContainer,
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
-                                text = "Suplente sin app",
+                                text = "Suplente",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -791,9 +800,20 @@ private fun AttendeeRowCard(
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    attendee.preferredPositions.forEach { pos ->
-                        PositionBadge(code = pos)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    attendee.preferredPositions.forEachIndexed { index, pos ->
+                        if (index == 0) {
+                            PositionBadge(code = pos)
+                        } else {
+                            Text(
+                                text = "2ª: $pos",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -912,10 +932,12 @@ private fun CreateConvocatoriaDialog(
 @Composable
 private fun AddSubstituteDialog(
     onDismiss: () -> Unit,
-    onAdd: (String, PlayerPosition) -> Unit,
+    onAdd: (String, PlayerPosition, PlayerPosition?, Int) -> Unit,
 ) {
     var name by remember { mutableStateOf("") }
-    var selectedPos by remember { mutableStateOf(PlayerPosition.MED) }
+    var primaryPos by remember { mutableStateOf(PlayerPosition.MED) }
+    var secondaryPos by remember { mutableStateOf<PlayerPosition?>(null) }
+    var estimatedOverall by remember { mutableIntStateOf(60) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -923,7 +945,7 @@ private fun AddSubstituteDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Añade su nombre y posición a mano para completar los 14 y que entre en el sorteo.",
+                    text = "Añade su nombre, posiciones y una media orientativa para incluirlo en el sorteo.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -937,16 +959,32 @@ private fun AddSubstituteDialog(
                         .fillMaxWidth()
                         .testTag("dialog_substitute_name")
                 )
-                Text("Posición", style = MaterialTheme.typography.titleSmall)
-                PositionSelectorChips(
-                    selected = setOf(selectedPos),
-                    onToggle = { selectedPos = it }
+                DualPositionSelector(
+                    primary = primaryPos,
+                    secondary = secondaryPos,
+                    onPrimarySelected = { primaryPos = it },
+                    onSecondarySelected = { secondaryPos = it }
                 )
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Media estimada", style = MaterialTheme.typography.titleSmall)
+                        OverallBadge(overall = estimatedOverall)
+                    }
+                    Slider(
+                        value = estimatedOverall.toFloat(),
+                        onValueChange = { estimatedOverall = it.roundToInt().coerceIn(1, 99) },
+                        valueRange = 1f..99f
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onAdd(name, selectedPos) },
+                onClick = { onAdd(name, primaryPos, secondaryPos, estimatedOverall) },
                 enabled = name.trim().length >= 2,
                 modifier = Modifier.testTag("dialog_substitute_confirm")
             ) {

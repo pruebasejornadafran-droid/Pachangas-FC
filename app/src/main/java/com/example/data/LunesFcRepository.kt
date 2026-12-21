@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
+import com.example.model.PlayerStats
 
 class PachangasFcRepository(
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance(),
@@ -129,14 +130,21 @@ class PachangasFcRepository(
         displayName: String,
         preferredPositions: List<PlayerPosition>,
         notificationsEnabled: Boolean,
+        stats: PlayerStats = PlayerStats(),
+        photoUrl: String = "",
+        avatarBase64: String = "",
     ): Result<Unit> {
         var docPath = "players/unauthenticated"
         return try {
             val uid = requireUserId()
             val cleanName = displayName.trim()
             require(cleanName.length in 2..40) { "El nombre debe tener entre 2 y 40 caracteres." }
-            val positionCodes = preferredPositions.map { it.code }.distinct().take(4)
-            require(positionCodes.isNotEmpty()) { "Selecciona al menos una posición preferida." }
+            val positionCodes = preferredPositions.map { it.code }.distinct().take(2)
+            require(positionCodes.isNotEmpty()) { "Selecciona al menos una posición principal." }
+            val cleanPhotoUrl = photoUrl.trim().take(500)
+            val cleanAvatarBase64 = avatarBase64.trim()
+            require(cleanAvatarBase64.length <= 45_000) { "La imagen de perfil es demasiado grande." }
+            val cleanStatsMap = stats.sanitized().toMap()
 
             val docRef = db.collection("players").document(uid)
             docPath = docRef.path
@@ -146,6 +154,9 @@ class PachangasFcRepository(
                     mapOf(
                         "displayName" to cleanName,
                         "preferredPositions" to positionCodes,
+                        "stats" to cleanStatsMap,
+                        "photoUrl" to cleanPhotoUrl,
+                        "avatarBase64" to cleanAvatarBase64,
                         "notificationsEnabled" to notificationsEnabled,
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
@@ -156,6 +167,9 @@ class PachangasFcRepository(
                         "userId" to uid,
                         "displayName" to cleanName,
                         "preferredPositions" to positionCodes,
+                        "stats" to cleanStatsMap,
+                        "photoUrl" to cleanPhotoUrl,
+                        "avatarBase64" to cleanAvatarBase64,
                         "notificationsEnabled" to notificationsEnabled,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp(),
@@ -366,7 +380,10 @@ class PachangasFcRepository(
             docPath = attRef.path
 
             val status = if (confirming) AttendanceStatus.CONFIRMED.name else AttendanceStatus.DECLINED.name
-            val positions = profile.preferredPositions.ifEmpty { listOf(PlayerPosition.MED.code) }
+            val positions = profile.preferredPositions.take(2).ifEmpty { listOf(PlayerPosition.MED.code) }
+            val statsMap = profile.stats.sanitized().toMap()
+            val cleanPhotoUrl = profile.photoUrl.trim().take(500)
+            val cleanAvatarBase64 = profile.avatarBase64.trim().take(45_000)
             val existing = attRef.get().await()
 
             if (existing.exists()) {
@@ -374,6 +391,9 @@ class PachangasFcRepository(
                     mapOf(
                         "displayName" to profile.displayName,
                         "preferredPositions" to positions,
+                        "stats" to statsMap,
+                        "photoUrl" to cleanPhotoUrl,
+                        "avatarBase64" to cleanAvatarBase64,
                         "attendanceStatus" to status,
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
@@ -388,6 +408,9 @@ class PachangasFcRepository(
                         "memberUids" to (convocatoria.memberUids + uid).distinct(),
                         "displayName" to profile.displayName,
                         "preferredPositions" to positions,
+                        "stats" to statsMap,
+                        "photoUrl" to cleanPhotoUrl,
+                        "avatarBase64" to cleanAvatarBase64,
                         "guest" to false,
                         "attendanceStatus" to status,
                         "createdAt" to FieldValue.serverTimestamp(),
@@ -415,13 +438,21 @@ class PachangasFcRepository(
     suspend fun addManualSubstitute(
         convocatoria: Convocatoria,
         substituteName: String,
-        position: PlayerPosition,
+        primaryPosition: PlayerPosition,
+        secondaryPosition: PlayerPosition? = null,
+        estimatedOverall: Int = 60,
     ): Result<Unit> {
         var docPath = "convocatorias/${convocatoria.id}/attendees/guest"
         return try {
             val uid = requireUserId()
             val cleanName = substituteName.trim()
             require(cleanName.length in 2..40) { "El nombre del suplente debe tener entre 2 y 40 caracteres." }
+
+            val positions = listOfNotNull(
+                primaryPosition.code,
+                secondaryPosition?.takeIf { it != primaryPosition }?.code
+            )
+            val statsMap = PlayerStats.uniform(estimatedOverall).toMap()
 
             val convRef = db.collection("convocatorias").document(convocatoria.id)
             val guestId = "guest_${UUID.randomUUID().toString().replace("-", "").take(10)}"
@@ -436,7 +467,10 @@ class PachangasFcRepository(
                     "addedByUid" to uid,
                     "memberUids" to (convocatoria.memberUids + uid).distinct(),
                     "displayName" to cleanName,
-                    "preferredPositions" to listOf(position.code),
+                    "preferredPositions" to positions,
+                    "stats" to statsMap,
+                    "photoUrl" to "",
+                    "avatarBase64" to "",
                     "guest" to true,
                     "attendanceStatus" to AttendanceStatus.CONFIRMED.name,
                     "createdAt" to FieldValue.serverTimestamp(),

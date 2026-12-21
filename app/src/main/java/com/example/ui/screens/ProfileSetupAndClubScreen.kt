@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -29,6 +28,7 @@ import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -47,10 +47,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -59,23 +59,59 @@ import androidx.compose.ui.unit.dp
 import com.example.model.FootballClub
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
+import com.example.model.PlayerStats
 import com.example.notifications.NotificationHelper
-import com.example.ui.components.PositionSelectorChips
+import com.example.ui.components.DualPositionSelector
+import com.example.ui.components.OverallBadge
+import com.example.ui.components.PlayerAvatar
+import com.example.ui.components.PlayerStatsEditor
+import com.example.ui.components.buildPositionList
+import com.example.ui.components.encodeUriToAvatarBase64
 import com.example.ui.theme.PitchDeep
 import com.example.ui.theme.PitchEmerald
 import com.example.ui.theme.TurfLimeBright
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun OnboardingProfileScreen(
     initialName: String,
+    initialPhotoUrl: String = "",
     isBusy: Boolean,
-    onSaveProfile: (String, List<PlayerPosition>, Boolean) -> Unit,
+    onSaveProfile: (String, List<PlayerPosition>, Boolean, PlayerStats, String, String) -> Unit,
     onSignOut: () -> Unit,
 ) {
-    var name by remember { mutableStateOf(initialName) }
-    var selectedPositions by remember { mutableStateOf(setOf(PlayerPosition.MED)) }
-    var notificationsEnabled by remember { mutableStateOf(true) }
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var name by remember { mutableStateOf(initialName) }
+    var primaryPosition by remember { mutableStateOf(PlayerPosition.MED) }
+    var secondaryPosition by remember { mutableStateOf<PlayerPosition?>(null) }
+    var stats by remember { mutableStateOf(PlayerStats()) }
+    var photoUrl by remember { mutableStateOf(initialPhotoUrl) }
+    var avatarBase64 by remember { mutableStateOf("") }
+    var isProcessingPhoto by remember { mutableStateOf(false) }
+    var photoError by remember { mutableStateOf<String?>(null) }
+    var notificationsEnabled by remember { mutableStateOf(true) }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isProcessingPhoto = true
+                photoError = null
+                val encoded = withContext(Dispatchers.IO) { encodeUriToAvatarBase64(context, uri) }
+                isProcessingPhoto = false
+                if (encoded != null) {
+                    avatarBase64 = encoded
+                } else {
+                    photoError = "No se pudo procesar la imagen. Prueba con otra."
+                }
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -127,7 +163,7 @@ fun OnboardingProfileScreen(
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Tus colegas verán tu nombre y tus posiciones favoritas para armar equipos equilibrados cada lunes.",
+                text = "Elige tu foto, posición principal, secundaria y tus notas para armar equipos equilibrados.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -141,6 +177,26 @@ fun OnboardingProfileScreen(
                     modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
+                    PhotoEditorRow(
+                        displayName = name,
+                        avatarBase64 = avatarBase64,
+                        photoUrl = photoUrl,
+                        googlePhotoUrl = initialPhotoUrl,
+                        isProcessing = isProcessingPhoto,
+                        errorText = photoError,
+                        onPickFromGallery = { imagePickerLauncher.launch("image/*") },
+                        onUseGooglePhoto = {
+                            avatarBase64 = ""
+                            photoUrl = initialPhotoUrl
+                            photoError = null
+                        },
+                        onClearPhoto = {
+                            avatarBase64 = ""
+                            photoUrl = ""
+                            photoError = null
+                        }
+                    )
+
                     OutlinedTextField(
                         value = name,
                         onValueChange = { if (it.length <= 40) name = it },
@@ -152,28 +208,12 @@ fun OnboardingProfileScreen(
                             .testTag("profile_name_input")
                     )
 
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Posiciones preferidas",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Puedes elegir una o varias.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        PositionSelectorChips(
-                            selected = selectedPositions,
-                            onToggle = { pos ->
-                                selectedPositions = if (pos in selectedPositions && selectedPositions.size > 1) {
-                                    selectedPositions - pos
-                                } else {
-                                    selectedPositions + pos
-                                }
-                            }
-                        )
-                    }
+                    DualPositionSelector(
+                        primary = primaryPosition,
+                        secondary = secondaryPosition,
+                        onPrimarySelected = { primaryPosition = it },
+                        onSecondarySelected = { secondaryPosition = it }
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -200,7 +240,19 @@ fun OnboardingProfileScreen(
                 }
             }
 
-            val isValid = name.trim().length >= 2 && selectedPositions.isNotEmpty()
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                PlayerStatsEditor(
+                    stats = stats,
+                    onStatsChange = { stats = it },
+                    modifier = Modifier.padding(20.dp)
+                )
+            }
+
+            val isValid = name.trim().length >= 2
             Button(
                 onClick = {
                     if (notificationsEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -210,9 +262,16 @@ fun OnboardingProfileScreen(
                     } else if (notificationsEnabled) {
                         NotificationHelper.scheduleWeeklyMondayReminder(context)
                     }
-                    onSaveProfile(name, selectedPositions.toList(), notificationsEnabled)
+                    onSaveProfile(
+                        name,
+                        buildPositionList(primaryPosition, secondaryPosition),
+                        notificationsEnabled,
+                        stats,
+                        photoUrl,
+                        avatarBase64,
+                    )
                 },
-                enabled = isValid && !isBusy,
+                enabled = isValid && !isBusy && !isProcessingPhoto,
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = PitchEmerald, contentColor = Color.White),
                 modifier = Modifier
@@ -365,22 +424,45 @@ fun ClubOnboardingScreen(
 fun ProfileTabScreen(
     profile: PlayerProfile,
     clubs: List<FootballClub>,
+    initialGooglePhotoUrl: String = "",
     isBusy: Boolean,
     contentPadding: PaddingValues,
-    onSaveProfile: (String, List<PlayerPosition>, Boolean) -> Unit,
+    onSaveProfile: (String, List<PlayerPosition>, Boolean, PlayerStats, String, String) -> Unit,
     onJoinClub: (String) -> Unit,
     onTestNotification: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var name by remember(profile.displayName) { mutableStateOf(profile.displayName) }
-    var selectedPositions by remember(profile.preferredPositions) {
-        mutableStateOf(
-            profile.preferredPositions.map { PlayerPosition.fromCode(it) }.toSet().ifEmpty { setOf(PlayerPosition.MED) }
-        )
-    }
+    var primaryPosition by remember(profile.preferredPositions) { mutableStateOf(profile.primaryPosition()) }
+    var secondaryPosition by remember(profile.preferredPositions) { mutableStateOf(profile.secondaryPosition()) }
+    var stats by remember(profile.stats) { mutableStateOf(profile.stats.sanitized()) }
+    var photoUrl by remember(profile.photoUrl) { mutableStateOf(profile.photoUrl) }
+    var avatarBase64 by remember(profile.avatarBase64) { mutableStateOf(profile.avatarBase64) }
+    var isProcessingPhoto by remember { mutableStateOf(false) }
+    var photoError by remember { mutableStateOf<String?>(null) }
     var notificationsEnabled by remember(profile.notificationsEnabled) { mutableStateOf(profile.notificationsEnabled) }
     var joinCode by remember { mutableStateOf("") }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isProcessingPhoto = true
+                photoError = null
+                val encoded = withContext(Dispatchers.IO) { encodeUriToAvatarBase64(context, uri) }
+                isProcessingPhoto = false
+                if (encoded != null) {
+                    avatarBase64 = encoded
+                } else {
+                    photoError = "No se pudo procesar la imagen. Prueba con otra."
+                }
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -404,42 +486,60 @@ fun ProfileTabScreen(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Player header card
+            // Player summary card
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .background(PitchEmerald),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        Text(
-                            text = profile.displayName.trim().take(2).uppercase().ifEmpty { "FC" },
-                            style = MaterialTheme.typography.titleLarge,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
+                        PlayerAvatar(
+                            displayName = profile.displayName,
+                            avatarBase64 = profile.avatarBase64,
+                            photoUrl = profile.photoUrl,
+                            size = 62.dp
                         )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(profile.displayName, style = MaterialTheme.typography.titleLarge)
+                                OverallBadge(overall = profile.stats.calculateOverall())
+                            }
+                            val posText = profile.secondaryPosition()?.let {
+                                "Principal: ${profile.primaryPosition().code} · Sec: ${it.code}"
+                            } ?: "Principal: ${profile.primaryPosition().code}"
+                            Text(
+                                text = posText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(Icons.Rounded.Badge, contentDescription = null, tint = PitchEmerald)
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(profile.displayName, style = MaterialTheme.typography.titleLarge)
-                        Text(
-                            text = "Posiciones: ${profile.preferredPositions.joinToString(" · ")}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        MiniStatPill("RIT", profile.stats.ritmo)
+                        MiniStatPill("TIR", profile.stats.tiro)
+                        MiniStatPill("PAS", profile.stats.pase)
+                        MiniStatPill("REG", profile.stats.regate)
+                        MiniStatPill("DEF", profile.stats.defensa)
+                        MiniStatPill("FIS", profile.stats.fisico)
                     }
-                    Icon(Icons.Rounded.Badge, contentDescription = null, tint = PitchEmerald)
                 }
             }
 
@@ -453,6 +553,27 @@ fun ProfileTabScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     Text("Editar ficha de jugador", style = MaterialTheme.typography.titleMedium)
+
+                    PhotoEditorRow(
+                        displayName = name,
+                        avatarBase64 = avatarBase64,
+                        photoUrl = photoUrl,
+                        googlePhotoUrl = initialGooglePhotoUrl,
+                        isProcessing = isProcessingPhoto,
+                        errorText = photoError,
+                        onPickFromGallery = { imagePickerLauncher.launch("image/*") },
+                        onUseGooglePhoto = {
+                            avatarBase64 = ""
+                            photoUrl = initialGooglePhotoUrl
+                            photoError = null
+                        },
+                        onClearPhoto = {
+                            avatarBase64 = ""
+                            photoUrl = ""
+                            photoError = null
+                        }
+                    )
+
                     OutlinedTextField(
                         value = name,
                         onValueChange = { if (it.length <= 40) name = it },
@@ -462,17 +583,19 @@ fun ProfileTabScreen(
                             .fillMaxWidth()
                             .testTag("edit_profile_name_input")
                     )
-                    Text("Posiciones preferidas", style = MaterialTheme.typography.titleSmall)
-                    PositionSelectorChips(
-                        selected = selectedPositions,
-                        onToggle = { pos ->
-                            selectedPositions = if (pos in selectedPositions && selectedPositions.size > 1) {
-                                selectedPositions - pos
-                            } else {
-                                selectedPositions + pos
-                            }
-                        }
+
+                    DualPositionSelector(
+                        primary = primaryPosition,
+                        secondary = secondaryPosition,
+                        onPrimarySelected = { primaryPosition = it },
+                        onSecondarySelected = { secondaryPosition = it }
                     )
+
+                    PlayerStatsEditor(
+                        stats = stats,
+                        onStatsChange = { stats = it }
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -508,8 +631,17 @@ fun ProfileTabScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
-                            onClick = { onSaveProfile(name, selectedPositions.toList(), notificationsEnabled) },
-                            enabled = name.trim().length >= 2 && !isBusy,
+                            onClick = {
+                                onSaveProfile(
+                                    name,
+                                    buildPositionList(primaryPosition, secondaryPosition),
+                                    notificationsEnabled,
+                                    stats,
+                                    photoUrl,
+                                    avatarBase64,
+                                )
+                            },
+                            enabled = name.trim().length >= 2 && !isBusy && !isProcessingPhoto,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = PitchEmerald, contentColor = Color.White),
                             modifier = Modifier
@@ -632,5 +764,85 @@ fun ProfileTabScreen(
                 Text("Cerrar sesión")
             }
         }
+    }
+}
+
+@Composable
+private fun PhotoEditorRow(
+    displayName: String,
+    avatarBase64: String,
+    photoUrl: String,
+    googlePhotoUrl: String,
+    isProcessing: Boolean,
+    errorText: String?,
+    onPickFromGallery: () -> Unit,
+    onUseGooglePhoto: () -> Unit,
+    onClearPhoto: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                PlayerAvatar(
+                    displayName = displayName,
+                    avatarBase64 = avatarBase64,
+                    photoUrl = photoUrl,
+                    size = 64.dp
+                )
+                if (isProcessing) {
+                    CircularProgressIndicator(modifier = Modifier.size(26.dp), color = Color.White, strokeWidth = 2.5.dp)
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedButton(
+                    onClick = onPickFromGallery,
+                    enabled = !isProcessing,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.height(40.dp)
+                ) {
+                    Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Elegir foto")
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (googlePhotoUrl.isNotBlank() && (avatarBase64.isNotBlank() || photoUrl != googlePhotoUrl)) {
+                        TextButton(onClick = onUseGooglePhoto, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                            Text("Usar Google", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    if (avatarBase64.isNotBlank() || photoUrl.isNotBlank()) {
+                        TextButton(onClick = onClearPhoto, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                            Text("Quitar", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
+        if (!errorText.isNullOrBlank()) {
+            Text(
+                text = errorText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+    }
+}
+
+@Composable
+private fun MiniStatPill(label: String, value: Int) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = "${value.coerceIn(1, 99)}",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold
+        )
     }
 }

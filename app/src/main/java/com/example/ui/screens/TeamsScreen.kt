@@ -31,9 +31,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,11 +51,14 @@ import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
 import com.example.model.MatchAttendee
 import com.example.model.TeamSlot
+import com.example.ui.components.OverallBadge
+import com.example.ui.components.PlayerAvatar
 import com.example.ui.components.PositionBadge
 import com.example.ui.components.TacticalPitchCanvas
 import com.example.ui.theme.PitchEmerald
 import com.example.ui.theme.TeamBlue
 import com.example.ui.theme.TeamCoral
+import kotlin.math.roundToInt
 
 @Composable
 fun TeamsScreen(
@@ -59,13 +66,18 @@ fun TeamsScreen(
     attendees: List<MatchAttendee>,
     isBusy: Boolean,
     contentPadding: PaddingValues,
-    onGenerateTeams: (Convocatoria, List<MatchAttendee>) -> Unit,
+    onGenerateTeams: (Convocatoria, List<MatchAttendee>, Boolean) -> Unit,
     onMarkCompleted: (String) -> Unit,
     onGoToConvocatoria: () -> Unit,
 ) {
     val context = LocalContext.current
+    var balanceByRating by remember { mutableStateOf(false) }
+
     val confirmedCount = remember(attendees) {
         attendees.count { AttendanceStatus.fromRaw(it.attendanceStatus) == AttendanceStatus.CONFIRMED }
+    }
+    val attendeeMap = remember(attendees) {
+        attendees.associateBy { it.id }
     }
 
     Box(
@@ -130,8 +142,22 @@ fun TeamsScreen(
                 )
                 Spacer(modifier = Modifier.height(20.dp))
                 if (confirmedCount >= minRequired && !isCompleted) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Equilibrar por media", style = MaterialTheme.typography.titleSmall)
+                        Switch(
+                            checked = balanceByRating,
+                            onCheckedChange = { balanceByRating = it },
+                            enabled = !isBusy
+                        )
+                    }
                     Button(
-                        onClick = { onGenerateTeams(convocatoria, attendees) },
+                        onClick = { onGenerateTeams(convocatoria, attendees, balanceByRating) },
                         enabled = !isBusy,
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = PitchEmerald, contentColor = Color.White),
@@ -186,44 +212,60 @@ fun TeamsScreen(
                 }
 
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (!isCompleted && confirmedCount >= minRequired) {
-                            OutlinedButton(
-                                onClick = { onGenerateTeams(convocatoria, attendees) },
-                                enabled = !isBusy,
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Equilibrar por media al re-sortear", style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked = balanceByRating,
+                                    onCheckedChange = { balanceByRating = it },
+                                    enabled = !isBusy
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (!isCompleted && confirmedCount >= minRequired) {
+                                OutlinedButton(
+                                    onClick = { onGenerateTeams(convocatoria, attendees, balanceByRating) },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("reroll_teams_button")
+                                ) {
+                                    Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Re-sortear")
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    val text = buildShareText(convocatoria)
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, text)
+                                    }
+                                    context.startActivity(Intent.createChooser(sendIntent, "Compartir equipos"))
+                                },
                                 shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = PitchEmerald, contentColor = Color.White),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
-                                    .testTag("reroll_teams_button")
+                                    .testTag("share_teams_button")
                             ) {
-                                Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Re-sortear")
+                                Text("Compartir")
                             }
-                        }
-                        Button(
-                            onClick = {
-                                val text = buildShareText(convocatoria)
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, text)
-                                }
-                                context.startActivity(Intent.createChooser(sendIntent, "Compartir equipos"))
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = PitchEmerald, contentColor = Color.White),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("share_teams_button")
-                        ) {
-                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Compartir")
                         }
                     }
                 }
@@ -232,7 +274,8 @@ fun TeamsScreen(
                     TeamRosterCard(
                         title = "Equipo Azul (${convocatoria.teamA.size})",
                         teamColor = TeamBlue,
-                        slots = convocatoria.teamA
+                        slots = convocatoria.teamA,
+                        attendeeMap = attendeeMap
                     )
                 }
 
@@ -240,7 +283,8 @@ fun TeamsScreen(
                     TeamRosterCard(
                         title = "Equipo Naranja (${convocatoria.teamB.size})",
                         teamColor = TeamCoral,
-                        slots = convocatoria.teamB
+                        slots = convocatoria.teamB,
+                        attendeeMap = attendeeMap
                     )
                 }
 
@@ -271,7 +315,10 @@ private fun TeamRosterCard(
     title: String,
     teamColor: Color,
     slots: List<TeamSlot>,
+    attendeeMap: Map<String, MatchAttendee>,
 ) {
+    val avgOverall = if (slots.isNotEmpty()) slots.map { it.overall }.average().roundToInt() else 0
+
     Card(
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -284,18 +331,35 @@ private fun TeamRosterCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(teamColor)
-                )
-                Text(title, style = MaterialTheme.typography.titleMedium)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(teamColor)
+                    )
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Media", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OverallBadge(overall = avgOverall)
+                }
             }
             slots.forEach { slot ->
+                val att = attendeeMap[slot.playerId]
+                val isSecondaryMatch = slot.naturalPosition &&
+                    slot.preferredPositions.getOrNull(1).equals(slot.assignedPosition, ignoreCase = true)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -306,24 +370,38 @@ private fun TeamRosterCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
+                        PlayerAvatar(
+                            displayName = slot.displayName,
+                            avatarBase64 = att?.avatarBase64.orEmpty(),
+                            photoUrl = att?.photoUrl.orEmpty(),
+                            size = 32.dp,
+                            containerColor = teamColor.copy(alpha = 0.2f),
+                            contentColor = teamColor
+                        )
                         PositionBadge(code = slot.assignedPosition, natural = slot.naturalPosition)
                         Text(
-                            text = slot.displayName,
+                            text = if (isSecondaryMatch) "${slot.displayName} (2ª)" else slot.displayName,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
                     }
-                    if (slot.guest) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text(
-                                text = "Suplente",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OverallBadge(overall = slot.overall)
+                        if (slot.guest) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "Sup.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -333,19 +411,21 @@ private fun TeamRosterCard(
 }
 
 private fun buildShareText(convocatoria: Convocatoria): String {
+    val avgA = if (convocatoria.teamA.isNotEmpty()) convocatoria.teamA.map { it.overall }.average().roundToInt() else 0
+    val avgB = if (convocatoria.teamB.isNotEmpty()) convocatoria.teamB.map { it.overall }.average().roundToInt() else 0
     val teamAText = convocatoria.teamA.joinToString("\n") {
-        "• [${it.assignedPosition}] ${it.displayName}${if (it.guest) " (Suplente)" else ""}"
+        "• [${it.assignedPosition}] ${it.displayName} (${it.overall})${if (it.guest) " · Suplente" else ""}"
     }
     val teamBText = convocatoria.teamB.joinToString("\n") {
-        "• [${it.assignedPosition}] ${it.displayName}${if (it.guest) " (Suplente)" else ""}"
+        "• [${it.assignedPosition}] ${it.displayName} (${it.overall})${if (it.guest) " · Suplente" else ""}"
     }
     return """
         ⚽ ${convocatoria.title}
         
-        🔵 EQUIPO AZUL:
+        🔵 EQUIPO AZUL (Media $avgA):
         $teamAText
         
-        🟠 EQUIPO NARANJA:
+        🟠 EQUIPO ROJO (Media $avgB):
         $teamBText
     """.trimIndent()
 }
