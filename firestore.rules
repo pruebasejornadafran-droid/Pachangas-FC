@@ -82,10 +82,10 @@ service cloud.firestore {
              data.displayName.size() <= 40 &&
              isValidPositionList(data.preferredPositions) &&
              (!('clubId' in data) || (data.clubId is string && isValidId(data.clubId))) &&
-             data.notificationsEnabled is bool
-             && (!('stats' in data) || isValidStats(data.stats))
-             && (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl))
-             && (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64));
+             (!('stats' in data) || isValidStats(data.stats)) &&
+             (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl)) &&
+             (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64)) &&
+             data.notificationsEnabled is bool;
     }
 
     function isValidClub(data) {
@@ -141,11 +141,11 @@ service cloud.firestore {
              data.displayName.size() >= 2 &&
              data.displayName.size() <= 40 &&
              isValidPositionList(data.preferredPositions) &&
+             (!('stats' in data) || isValidStats(data.stats)) &&
+             (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl)) &&
+             (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64)) &&
              data.guest is bool &&
-             data.attendanceStatus in ['CONFIRMED', 'DECLINED']
-             && (!('stats' in data) || isValidStats(data.stats))
-             && (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl))
-             && (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64));;
+             data.attendanceStatus in ['CONFIRMED', 'DECLINED'];
     }
 
     // 1. Player profiles (owner-isolated, no PII stored)
@@ -157,7 +157,7 @@ service cloud.firestore {
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'preferredPositions', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'createdAt', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'stats', 'photoUrl', 'avatarBase64', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp &&
                        incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp &&
@@ -172,7 +172,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp &&
                        incoming().updatedAt <= request.time &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'stats', 'photoUrl', 'avatarBase64', 'updatedAt']);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
@@ -304,7 +304,7 @@ service cloud.firestore {
                            (incoming().guest == true && incoming().userId == '' && incoming().attendanceStatus == 'CONFIRMED')
                          ) &&
                          incoming().keys().hasAll(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64']) &&
+                         incoming().keys().hasOnly(['convocatoriaId', 'clubId', 'userId', 'addedByUid', 'memberUids', 'displayName', 'preferredPositions', 'stats', 'photoUrl', 'avatarBase64', 'guest', 'attendanceStatus', 'createdAt', 'updatedAt']) &&
                          incoming().createdAt is timestamp &&
                          incoming().createdAt <= request.time &&
                          incoming().updatedAt is timestamp &&
@@ -327,10 +327,10 @@ service cloud.firestore {
                          (
                            (existing().guest == false &&
                             existing().userId == request.auth.uid &&
-                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64'])) ||
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'stats', 'photoUrl', 'avatarBase64', 'attendanceStatus', 'updatedAt'])) ||
                            (existing().guest == true &&
                             request.auth.uid in existing().memberUids &&
-                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'attendanceStatus', 'updatedAt', 'stats', 'photoUrl', 'avatarBase64'])) ||
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'stats', 'photoUrl', 'avatarBase64', 'attendanceStatus', 'updatedAt'])) ||
                            (!(request.auth.uid in existing().memberUids) &&
                             request.auth.uid in incoming().memberUids &&
                             incoming().memberUids.hasAll(existing().memberUids) &&
