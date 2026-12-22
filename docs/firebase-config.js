@@ -22,3 +22,9 @@ export const isFirebaseConfigured = () => {
     !firebaseConfig.messagingSenderId.startsWith("TU_")
   );
 };
+
+export const VAPID_KEY = "BBmQNqWd_Okdc3dnw3FWNh1oyebKteDJBFW1M0rz2HcH25q-FS2QGv4KlxW2QzSLzzTKI-gituxrUvYIoHl39l4";
+
+export const isPushConfigured = () => {
+  return Boolean(VAPID_KEY && !VAPID_KEY.startsWith("PEGA_AQUI_"));
+};

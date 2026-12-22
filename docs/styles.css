@@ -808,11 +808,14 @@ input[type="range"]:disabled {
 }
 
 /* Tactical Pitch */
+/* Tactical Pitch */
 .pitch {
   position: relative;
   width: 100%;
+  max-width: 420px;
+  margin: 0 auto;
   aspect-ratio: 3 / 4.2;
-  max-height: 540px;
+  max-height: 580px;
   border-radius: 22px;
   background:
     repeating-linear-gradient(

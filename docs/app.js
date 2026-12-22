@@ -30,6 +30,14 @@ import {
 
 import { firebaseConfig, isFirebaseConfigured } from "./firebase-config.js";
 import {
+  getPushCapability,
+  isPushEnabledLocally,
+  bindForegroundPushMessages,
+  enableBrowserPush,
+  syncExistingPushToken,
+  disableBrowserPush
+} from "./push-notifications.js";
+import {
   POSITIONS,
   sanitizeStats,
   calculateOverall,
@@ -82,6 +90,11 @@ const state = {
 
   isAdmin: false,
   allPlayers: [],
+  pushChecked: false,
+  pushSupported: false,
+  pushMessage: "",
+  pushEnabled: false,
+  pushBusy: false,
   profileLoaded: false,
   profile: null,
   clubsLoaded: false,
@@ -418,6 +431,10 @@ function clearSubs() {
   });
   unsubs.consejos = [];
 }
+
+if (state.user && localStorage.getItem("pfc_push_token_id")) {
+    await disableBrowserPush(app, db, state.user.uid).catch(() => {});
+  }
 
 function subscribeAttendees(convId) {
   if (typeof unsubs.attendees === "function") {
@@ -2006,7 +2023,24 @@ function renderPerfilTab() {
         </div>`
           : ""
       }
-
+      <div class="card">
+        <h2 class="title-md">🔔 Notificaciones en este navegador</h2>
+        ${
+          !state.pushChecked
+            ? `<p class="text-muted">Comprobando compatibilidad...</p>`
+            : !state.pushSupported
+            ? `<p class="text-muted">${esc(state.pushMessage)}</p>`
+            : state.pushEnabled
+            ? `<p class="text-muted">Activadas en este dispositivo: convocatorias, Consejo del BAR y MVPs.</p>
+               <button class="btn btn-outline btn-block" data-action="disable-push" ${state.pushBusy ? "disabled" : ""}>
+                 ${state.pushBusy ? "Desactivando..." : "Desactivar avisos en este dispositivo"}
+               </button>`
+            : `<p class="text-muted">Opcional: recíbelas en este móvil u ordenador aunque cierres la app.</p>
+               <button class="btn btn-primary btn-block" data-action="enable-push" ${state.pushBusy ? "disabled" : ""}>
+                 ${state.pushBusy ? "Activando..." : "Activar avisos en este dispositivo"}
+               </button>`
+        }
+      </div>
       <button class="btn btn-outline btn-block" data-action="sign-out">Cerrar sesión</button>
     </div>
   `;
@@ -2459,6 +2493,39 @@ document.addEventListener("click", async (e) => {
   // Auth & Navigation
   if (action === "login-google") return handleGoogleLogin();
   if (action === "sign-out") return handleSignOut();
+  if (action === "enable-push") {
+    if (!state.user || state.pushBusy) return;
+    state.pushBusy = true;
+    render();
+    try {
+      await enableBrowserPush(app, db, state.user.uid);
+      state.pushEnabled = true;
+      await bindForegroundPushMessages(app, showToast);
+      showToast("Notificaciones push activadas en este dispositivo");
+    } catch (err) {
+      showToast(err?.message || "No se pudieron activar las notificaciones.");
+    } finally {
+      state.pushBusy = false;
+      render();
+    }
+    return;
+  }
+  if (action === "disable-push") {
+    if (!state.user || state.pushBusy) return;
+    state.pushBusy = true;
+    render();
+    try {
+      await disableBrowserPush(app, db, state.user.uid);
+      state.pushEnabled = false;
+      showToast("Notificaciones push desactivadas en este dispositivo");
+    } catch (err) {
+      showToast(err?.message || "Error desactivando notificaciones.");
+    } finally {
+      state.pushBusy = false;
+      render();
+    }
+    return;
+  }
   if (action === "go-tab") {
     state.tab = btn.dataset.tab;
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -2809,6 +2876,17 @@ async function boot() {
       state.clubsLoaded = false;
       state.convsLoaded = false;
       subscribeUserData(user);
+      getPushCapability().then(async (cap) => {
+        state.pushChecked = true;
+        state.pushSupported = cap.supported;
+        state.pushMessage = cap.message || "";
+        state.pushEnabled = cap.supported && isPushEnabledLocally();
+        if (state.pushEnabled) {
+          await bindForegroundPushMessages(app, showToast);
+          await syncExistingPushToken(app, db, user.uid);
+        }
+        render();
+      });
     } else {
       clearSubs();
       state.profile = null;

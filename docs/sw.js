@@ -1,9 +1,13 @@
-const CACHE_NAME = "pachangas-fc-pwa-v1";
+importScripts("https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js");
+importScripts("https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js");
+
+const CACHE_NAME = "pachangas-fc-pwa-v3";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
+  "./push-notifications.js",
   "./team-generator.js",
   "./firebase-config.js",
   "./manifest.webmanifest",
@@ -12,6 +16,38 @@ const STATIC_ASSETS = [
   "./icons/apple-touch-icon.png",
   "./assets/img_pitch_banner.jpg"
 ];
+
+// Pega aquí los mismos datos públicos que en docs/firebase-config.js
+const pfcFirebaseConfig = {
+  apiKey: "PEGA_TU_API_KEY",
+  authDomain: "pachangas-fc.firebaseapp.com",
+  projectId: "pachangas-fc",
+  storageBucket: "pachangas-fc.firebasestorage.app",
+  messagingSenderId: "PEGA_TU_MESSAGING_SENDER_ID",
+  appId: "PEGA_TU_APP_ID"
+};
+
+if (pfcFirebaseConfig.apiKey && !pfcFirebaseConfig.apiKey.startsWith("PEGA_")) {
+  try {
+    firebase.initializeApp(pfcFirebaseConfig);
+    const messaging = firebase.messaging();
+    messaging.onBackgroundMessage((payload) => {
+      // Si el envío ya trae objeto `notification`, el navegador lo muestra solo (evita duplicados)
+      if (payload && payload.notification) return;
+      const data = (payload && payload.data) || {};
+      if (data.title) {
+        self.registration.showNotification(data.title, {
+          body: data.body || "",
+          icon: "./icons/icon-192.png",
+          badge: "./icons/icon-192.png",
+          data: { url: data.url || "./" }
+        });
+      }
+    });
+  } catch (err) {
+    console.warn("FCM init warning:", err);
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -34,10 +70,8 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
 
   const url = new URL(req.url);
-  // Never intercept cross-origin requests (Firebase, Google Auth, gstatic, etc.)
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for HTML/JS/CSS so updates arrive quickly when you push to GitHub
   event.respondWith(
     fetch(req)
       .then((res) => {
