@@ -357,14 +357,6 @@ fun ConvocatoriasScreen(
                                     onClick = { showSubstituteDialog = true },
                                     enabled = !isCompleted && !isBusy,
                                     shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(50.dp)
-                                        .testTag("add_substitute_button"),
-                                        contentPadding = PaddingValues(horizontal = 8.dp)OutlinedButton(
-                                    onClick = { showSubstituteDialog = true },
-                                    enabled = !isCompleted && !isBusy,
-                                    shape = RoundedCornerShape(14.dp),
                                     contentPadding = PaddingValues(horizontal = 8.dp),
                                     modifier = Modifier
                                         .weight(1f)
