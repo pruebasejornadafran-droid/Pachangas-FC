@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.PachangasFcRepository
 import com.example.domain.TeamGenerator
+import com.example.model.ConsejoDelBarCase
 import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
 import com.example.model.FootballClub
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -94,6 +96,36 @@ class PachangasFcViewModel(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = UiState.Loading
+        )
+
+    val consejoCasesState: StateFlow<UiState<List<ConsejoDelBarCase>>> = clubsState
+        .flatMapLatest { state ->
+            val clubs = (state as? UiState.Success)?.data.orEmpty()
+            if (clubs.isEmpty()) {
+                flowOf<UiState<List<ConsejoDelBarCase>>>(UiState.Success(emptyList()))
+            } else {
+                val flows = clubs.map { club ->
+                    repository.observeActiveConsejoCases(club.id, currentUserId)
+                        .catch { error ->
+                            if (error is CancellationException) throw error
+                            Log.w(TAG, "Error observando Consejo del BAR en ${club.id}", error)
+                            emit(emptyList())
+                        }
+                }
+                combine(flows) { arrays ->
+                    arrays.flatMap { it }
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }.map<List<ConsejoDelBarCase>, UiState<List<ConsejoDelBarCase>>> { UiState.Success(it) }
+            }
+        }
+        .catch { error ->
+            if (error is CancellationException) throw error
+            emit(unwrapError(error, "No se pudo cargar el Consejo del BAR"))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = UiState.Success(emptyList())
         )
 
     val convocatoriasState: StateFlow<UiState<List<Convocatoria>>> = repository.observeConvocatorias(currentUserId)
@@ -171,6 +203,37 @@ class PachangasFcViewModel(
                 onSaved()
             }.onFailure { err ->
                 _actionMessage.value = err.localizedMessage ?: "Error al guardar el perfil"
+            }
+        }
+    }
+
+    fun voteConsejoDelBar(clubId: String, offenderId: String, voteYes: Boolean) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.voteConsejoDelBar(clubId, offenderId, voteYes)
+            _isBusy.value = false
+            result.onSuccess {
+                _actionMessage.value = if (voteYes) {
+                    "Voto registrado: SÍ, es un jugón"
+                } else {
+                    "Voto registrado: NO, ¡que se baje la media!"
+                }
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "Error al registrar tu voto"
+            }
+        }
+    }
+
+    fun closeConsejoDelBar(clubId: String, offenderId: String, onClosed: () -> Unit = {}) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.closeConsejoDelBar(clubId, offenderId)
+            _isBusy.value = false
+            result.onSuccess {
+                _actionMessage.value = "El Consejo del BAR ha cerrado el caso"
+                onClosed()
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "Error al cerrar el caso"
             }
         }
     }

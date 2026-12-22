@@ -16,9 +16,11 @@ import androidx.compose.material.icons.outlined.EventAvailable
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.rounded.EventAvailable
+import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -39,6 +41,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -55,6 +58,7 @@ import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.signOut
 import com.example.ui.components.formatMatchDate
 import com.example.ui.screens.ClubOnboardingScreen
+import com.example.ui.screens.ConsejoDelBarScreen
 import com.example.ui.screens.ConvocatoriasScreen
 import com.example.ui.screens.OnboardingProfileScreen
 import com.example.ui.screens.ProfileTabScreen
@@ -157,6 +161,7 @@ private fun AuthenticatedShell(
     val allPlayersState by viewModel.allPlayersState.collectAsStateWithLifecycle()
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val clubsState by viewModel.clubsState.collectAsStateWithLifecycle()
+    val consejoCasesState by viewModel.consejoCasesState.collectAsStateWithLifecycle()
     val convocatoriasState by viewModel.convocatoriasState.collectAsStateWithLifecycle()
     val attendeesState by viewModel.attendeesState.collectAsStateWithLifecycle()
     val selectedConvId by viewModel.selectedConvocatoriaId.collectAsStateWithLifecycle()
@@ -164,6 +169,8 @@ private fun AuthenticatedShell(
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     var currentTab by remember { mutableStateOf(MainTab.CONVOCATORIAS) }
+    var dismissedCaseKeys by remember { mutableStateOf(setOf<String>()) }
+    var manuallyOpenedCaseKey by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(actionMessage) {
@@ -198,10 +205,6 @@ private fun AuthenticatedShell(
                 )
             }
         }
-    }
-
-    if (currentTab != MainTab.CONVOCATORIAS) {
-        BackHandler { currentTab = MainTab.CONVOCATORIAS }
     }
 
     val handleSignOut: () -> Unit = {
@@ -281,137 +284,205 @@ private fun AuthenticatedShell(
                                 }
                             }
                         } else {
-                            val convocatorias = (convocatoriasState as? UiState.Success)?.data.orEmpty()
-                            val selectedConv = convocatorias.firstOrNull { it.id == selectedConvId } ?: convocatorias.firstOrNull()
-                            val attendees = (attendeesState as? UiState.Success)?.data.orEmpty()
-                            val allPlayers = (allPlayersState as? UiState.Success)?.data.orEmpty()
-                            val useRail = LocalConfiguration.current.screenWidthDp >= 600
-
-                            Scaffold(
-                                contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                                snackbarHost = { SnackbarHost(snackbarHostState) },
-                                bottomBar = {
-                                    if (!useRail) {
-                                        NavigationBar {
-                                            MainTab.entries.forEach { tab ->
-                                                val selected = currentTab == tab
-                                                NavigationBarItem(
-                                                    selected = selected,
-                                                    onClick = { currentTab = tab },
-                                                    icon = {
-                                                        Icon(
-                                                            imageVector = tabIcon(tab, selected),
-                                                            contentDescription = tab.label
-                                                        )
-                                                    },
-                                                    label = { Text(tab.label) },
-                                                    modifier = Modifier.testTag("nav_${tab.name.lowercase()}")
-                                                )
-                                            }
-                                        }
+                            val activeConsejoCases = (consejoCasesState as? UiState.Success)?.data.orEmpty()
+                            val pendingCase = remember(activeConsejoCases, dismissedCaseKeys, manuallyOpenedCaseKey, currentUserId) {
+                                if (manuallyOpenedCaseKey != null) {
+                                    activeConsejoCases.firstOrNull { "${it.clubId}_${it.id}" == manuallyOpenedCaseKey }
+                                } else {
+                                    activeConsejoCases.firstOrNull { c ->
+                                        val key = "${c.clubId}_${c.id}"
+                                        key !in dismissedCaseKeys &&
+                                            !c.votesYes.containsKey(currentUserId) &&
+                                            !c.votesNo.containsKey(currentUserId)
                                     }
                                 }
-                            ) { innerPadding ->
-                                Row(modifier = Modifier.fillMaxSize()) {
-                                    if (useRail) {
-                                        NavigationRail {
-                                            MainTab.entries.forEach { tab ->
-                                                val selected = currentTab == tab
-                                                NavigationRailItem(
-                                                    selected = selected,
-                                                    onClick = { currentTab = tab },
-                                                    icon = {
-                                                        Icon(
-                                                            imageVector = tabIcon(tab, selected),
-                                                            contentDescription = tab.label
-                                                        )
-                                                    },
-                                                    label = { Text(tab.label) },
-                                                    modifier = Modifier.testTag("rail_${tab.name.lowercase()}")
-                                                )
+                            }
+
+                            if (pendingCase != null) {
+                                val pendingKey = "${pendingCase.clubId}_${pendingCase.id}"
+                                val clubOwnerId = clubs.firstOrNull { it.id == pendingCase.clubId }?.ownerId
+                                val canCloseCase = isAdmin || clubOwnerId == currentUserId
+
+                                BackHandler {
+                                    dismissedCaseKeys = dismissedCaseKeys + pendingKey
+                                    manuallyOpenedCaseKey = null
+                                }
+
+                                Scaffold(
+                                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                                ) { _ ->
+                                    ConsejoDelBarScreen(
+                                        case = pendingCase,
+                                        currentUserId = currentUserId,
+                                        isBusy = isBusy,
+                                        canCloseCase = canCloseCase,
+                                        onVote = { voteYes ->
+                                            manuallyOpenedCaseKey = pendingKey
+                                            viewModel.voteConsejoDelBar(pendingCase.clubId, pendingCase.id, voteYes)
+                                        },
+                                        onCloseCase = {
+                                            viewModel.closeConsejoDelBar(pendingCase.clubId, pendingCase.id) {
+                                                manuallyOpenedCaseKey = null
+                                            }
+                                        },
+                                        onClose = {
+                                            dismissedCaseKeys = dismissedCaseKeys + pendingKey
+                                            manuallyOpenedCaseKey = null
+                                        },
+                                    )
+                                }
+                            } else {
+                                if (currentTab != MainTab.CONVOCATORIAS) {
+                                    BackHandler { currentTab = MainTab.CONVOCATORIAS }
+                                }
+
+                                val convocatorias = (convocatoriasState as? UiState.Success)?.data.orEmpty()
+                                val selectedConv = convocatorias.firstOrNull { it.id == selectedConvId } ?: convocatorias.firstOrNull()
+                                val attendees = (attendeesState as? UiState.Success)?.data.orEmpty()
+                                val allPlayers = (allPlayersState as? UiState.Success)?.data.orEmpty()
+                                val useRail = LocalConfiguration.current.screenWidthDp >= 600
+
+                                Scaffold(
+                                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                                    floatingActionButton = {
+                                        if (activeConsejoCases.isNotEmpty()) {
+                                            ExtendedFloatingActionButton(
+                                                onClick = {
+                                                    val first = activeConsejoCases.first()
+                                                    manuallyOpenedCaseKey = "${first.clubId}_${first.id}"
+                                                },
+                                                containerColor = Color(0xFF1A1508),
+                                                contentColor = Color(0xFFF2D16B),
+                                                icon = { Icon(Icons.Rounded.Gavel, contentDescription = null) },
+                                                text = { Text("Consejo (${activeConsejoCases.size})") },
+                                            )
+                                        }
+                                    },
+                                    bottomBar = {
+                                        if (!useRail) {
+                                            NavigationBar {
+                                                MainTab.entries.forEach { tab ->
+                                                    val selected = currentTab == tab
+                                                    NavigationBarItem(
+                                                        selected = selected,
+                                                        onClick = { currentTab = tab },
+                                                        icon = {
+                                                            Icon(
+                                                                imageVector = tabIcon(tab, selected),
+                                                                contentDescription = tab.label
+                                                            )
+                                                        },
+                                                        label = { Text(tab.label) },
+                                                        modifier = Modifier.testTag("nav_${tab.name.lowercase()}")
+                                                    )
+                                                }
                                             }
                                         }
                                     }
-
-                                    when (currentTab) {
-                                        MainTab.CONVOCATORIAS -> {
-                                            ConvocatoriasScreen(
-                                                currentUserId = currentUserId,
-                                                profile = profile,
-                                                clubs = clubs,
-                                                convocatorias = convocatorias,
-                                                selectedConvocatoria = selectedConv,
-                                                attendees = attendees,
-                                                isBusy = isBusy,
-                                                contentPadding = innerPadding,
-                                                onSelectConvocatoria = { viewModel.selectConvocatoria(it) },
-                                                onCreateConvocatoria = { club, title, loc, dateMs, minP ->
-                                                    viewModel.createConvocatoria(club, title, loc, dateMs, minP)
-                                                },
-                                                onConfirmAttendance = { conv, confirming ->
-                                                    viewModel.confirmAttendance(conv, profile, confirming)
-                                                },
-                                                onAddSubstitute = { conv, subName, primaryPos, secondaryPos, estimatedOverall ->
-                                                    viewModel.addManualSubstitute(conv, subName, primaryPos, secondaryPos, estimatedOverall)
-                                                },
-                                                onRemoveAttendee = { convId, attId ->
-                                                    viewModel.removeAttendee(convId, attId)
-                                                },
-                                                onGenerateTeams = { conv, attList, balanceByRating ->
-                                                    viewModel.generateRandomTeams(conv, attList, balanceByRating)
-                                                    currentTab = MainTab.EQUIPOS
-                                                },
-                                                onTriggerNotification = { conv ->
-                                                    NotificationHelper.showConvocatoriaNotification(
-                                                        context = context,
-                                                        convocatoriaId = conv.id,
-                                                        title = "Convocatoria: ${conv.title}",
-                                                        body = "${formatMatchDate(conv.matchDateEpochMs)} · Toca para confirmar tu asistencia"
+                                ) { innerPadding ->
+                                    Row(modifier = Modifier.fillMaxSize()) {
+                                        if (useRail) {
+                                            NavigationRail {
+                                                MainTab.entries.forEach { tab ->
+                                                    val selected = currentTab == tab
+                                                    NavigationRailItem(
+                                                        selected = selected,
+                                                        onClick = { currentTab = tab },
+                                                        icon = {
+                                                            Icon(
+                                                                imageVector = tabIcon(tab, selected),
+                                                                contentDescription = tab.label
+                                                            )
+                                                        },
+                                                        label = { Text(tab.label) },
+                                                        modifier = Modifier.testTag("rail_${tab.name.lowercase()}")
                                                     )
                                                 }
-                                            )
+                                            }
                                         }
-                                        MainTab.EQUIPOS -> {
-                                            TeamsScreen(
-                                                convocatoria = selectedConv,
-                                                attendees = attendees,
-                                                isBusy = isBusy,
-                                                contentPadding = innerPadding,
-                                                onGenerateTeams = { conv, attList, balanceByRating ->
-                                                    viewModel.generateRandomTeams(conv, attList, balanceByRating)
-                                                },
-                                                onMarkCompleted = { convId ->
-                                                    viewModel.markCompleted(convId)
-                                                },
-                                                onGoToConvocatoria = { currentTab = MainTab.CONVOCATORIAS }
-                                            )
-                                        }
-                                        MainTab.PERFIL -> {
-                                            ProfileTabScreen(
-                                                profile = profile,
-                                                clubs = clubs,
-                                                initialGooglePhotoUrl = defaultPhotoUrl,
-                                                isAdmin = isAdmin,
-                                                allPlayers = allPlayers,
-                                                isBusy = isBusy,
-                                                contentPadding = innerPadding,
-                                                onSaveProfile = { name, positions, notif, stats, photoUrl, avatarBase64 ->
-                                                    viewModel.saveProfile(name, positions, notif, stats, photoUrl, avatarBase64)
-                                                },
-                                                onAdminUpdatePlayer = { targetUserId, name, positions, stats, statsLocked, clearPhoto ->
-                                                    viewModel.adminUpdatePlayer(targetUserId, name, positions, stats, statsLocked, clearPhoto)
-                                                },
-                                                onJoinClub = { code -> viewModel.joinClub(code) },
-                                                onTestNotification = {
-                                                    NotificationHelper.showConvocatoriaNotification(
-                                                        context = context,
-                                                        convocatoriaId = selectedConv?.id ?: "test",
-                                                        title = "Prueba de notificación",
-                                                        body = "Notificaciones locales activas en Pachangas FC"
-                                                    )
-                                                },
-                                                onSignOut = handleSignOut
-                                            )
+
+                                        when (currentTab) {
+                                            MainTab.CONVOCATORIAS -> {
+                                                ConvocatoriasScreen(
+                                                    currentUserId = currentUserId,
+                                                    profile = profile,
+                                                    clubs = clubs,
+                                                    convocatorias = convocatorias,
+                                                    selectedConvocatoria = selectedConv,
+                                                    attendees = attendees,
+                                                    isBusy = isBusy,
+                                                    contentPadding = innerPadding,
+                                                    onSelectConvocatoria = { viewModel.selectConvocatoria(it) },
+                                                    onCreateConvocatoria = { club, title, loc, dateMs, minP ->
+                                                        viewModel.createConvocatoria(club, title, loc, dateMs, minP)
+                                                    },
+                                                    onConfirmAttendance = { conv, confirming ->
+                                                        viewModel.confirmAttendance(conv, profile, confirming)
+                                                    },
+                                                    onAddSubstitute = { conv, subName, primaryPos, secondaryPos, estimatedOverall ->
+                                                        viewModel.addManualSubstitute(conv, subName, primaryPos, secondaryPos, estimatedOverall)
+                                                    },
+                                                    onRemoveAttendee = { convId, attId ->
+                                                        viewModel.removeAttendee(convId, attId)
+                                                    },
+                                                    onGenerateTeams = { conv, attList, balanceByRating ->
+                                                        viewModel.generateRandomTeams(conv, attList, balanceByRating)
+                                                        currentTab = MainTab.EQUIPOS
+                                                    },
+                                                    onTriggerNotification = { conv ->
+                                                        NotificationHelper.showConvocatoriaNotification(
+                                                            context = context,
+                                                            convocatoriaId = conv.id,
+                                                            title = "Convocatoria: ${conv.title}",
+                                                            body = "${formatMatchDate(conv.matchDateEpochMs)} · Toca para confirmar tu asistencia"
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                            MainTab.EQUIPOS -> {
+                                                TeamsScreen(
+                                                    convocatoria = selectedConv,
+                                                    attendees = attendees,
+                                                    isBusy = isBusy,
+                                                    contentPadding = innerPadding,
+                                                    onGenerateTeams = { conv, attList, balanceByRating ->
+                                                        viewModel.generateRandomTeams(conv, attList, balanceByRating)
+                                                    },
+                                                    onMarkCompleted = { convId ->
+                                                        viewModel.markCompleted(convId)
+                                                    },
+                                                    onGoToConvocatoria = { currentTab = MainTab.CONVOCATORIAS }
+                                                )
+                                            }
+                                            MainTab.PERFIL -> {
+                                                ProfileTabScreen(
+                                                    profile = profile,
+                                                    clubs = clubs,
+                                                    initialGooglePhotoUrl = defaultPhotoUrl,
+                                                    isAdmin = isAdmin,
+                                                    allPlayers = allPlayers,
+                                                    isBusy = isBusy,
+                                                    contentPadding = innerPadding,
+                                                    onSaveProfile = { name, positions, notif, stats, photoUrl, avatarBase64 ->
+                                                        viewModel.saveProfile(name, positions, notif, stats, photoUrl, avatarBase64)
+                                                    },
+                                                    onAdminUpdatePlayer = { targetUserId, name, positions, stats, statsLocked, clearPhoto ->
+                                                        viewModel.adminUpdatePlayer(targetUserId, name, positions, stats, statsLocked, clearPhoto)
+                                                    },
+                                                    onJoinClub = { code -> viewModel.joinClub(code) },
+                                                    onTestNotification = {
+                                                        NotificationHelper.showConvocatoriaNotification(
+                                                            context = context,
+                                                            convocatoriaId = selectedConv?.id ?: "test",
+                                                            title = "Prueba de notificación",
+                                                            body = "Notificaciones locales activas en Pachangas FC"
+                                                        )
+                                                    },
+                                                    onSignOut = handleSignOut
+                                                )
+                                            }
                                         }
                                     }
                                 }

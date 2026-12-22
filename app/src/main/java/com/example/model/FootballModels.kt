@@ -130,6 +130,22 @@ data class FootballClub(
 
 @Keep
 @IgnoreExtraProperties
+data class ConsejoDelBarCase(
+    @DocumentId val id: String = "",
+    val clubId: String = "",
+    val offenderName: String = "",
+    val offenderPhotoUrl: String = "",
+    val offenderAvatarBase64: String = "",
+    val stats: PlayerStats = PlayerStats(),
+    val overall: Int = 60,
+    val votesYes: Map<String, Boolean> = emptyMap(),
+    val votesNo: Map<String, Boolean> = emptyMap(),
+    val status: String = "ACTIVE",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
 data class TeamSlot(
     val playerId: String = "",
     val displayName: String = "",

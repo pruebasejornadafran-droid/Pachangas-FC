@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.domain.GeneratedTeams
 import com.example.model.AttendanceStatus
+import com.example.model.ConsejoDelBarCase
 import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
 import com.example.model.FootballClub
@@ -15,6 +16,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -118,6 +120,27 @@ class PachangasFcRepository(
         )
     }
 
+    fun observeActiveConsejoCases(clubId: String, userId: String): Flow<List<ConsejoDelBarCase>> = flow {
+        val uid = requireUserId()
+        require(uid == userId) { "Usuario no coincide con la sesión actual." }
+        require(clubId.isNotBlank()) { "ID de peña inválido." }
+        val path = "clubs/$clubId/consejo_del_bar"
+        emitAll(
+            db.collection("clubs")
+                .document(clubId)
+                .collection("consejo_del_bar")
+                .whereEqualTo("status", "ACTIVE")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(ConsejoDelBarCase::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    handleStreamError(error, OperationType.LIST, path, uid)
+                }
+        )
+    }
+
     fun observeConvocatorias(userId: String): Flow<List<Convocatoria>> = flow {
         val uid = requireUserId()
         require(uid == userId) { "Usuario no coincide con la sesión actual." }
@@ -175,11 +198,15 @@ class PachangasFcRepository(
             val cleanPhotoUrl = photoUrl.trim().take(500)
             val cleanAvatarBase64 = avatarBase64.trim()
             require(cleanAvatarBase64.length <= 45_000) { "La imagen de perfil es demasiado grande." }
-            val cleanStatsMap = stats.sanitized().toMap()
+            val cleanStats = stats.sanitized()
+            val cleanStatsMap = cleanStats.toMap()
 
             val docRef = db.collection("players").document(uid)
             docPath = docRef.path
             val existingSnap = docRef.get().await()
+            var statsWereApplied = false
+            var statsChanged = true
+
             if (existingSnap.exists()) {
                 val isLocked = existingSnap.getBoolean("statsLocked") == true
                 val isCurrentUserAdmin = if (isLocked) {
@@ -192,6 +219,11 @@ class PachangasFcRepository(
                     false
                 }
 
+                val previousStatsMap = existingSnap.get("stats") as? Map<*, *>
+                statsChanged = previousStatsMap == null || cleanStatsMap.any { (key, newValue) ->
+                    (previousStatsMap[key] as? Number)?.toInt() != (newValue as? Number)?.toInt()
+                }
+
                 val updates = mutableMapOf<String, Any>(
                     "displayName" to cleanName,
                     "preferredPositions" to positionCodes,
@@ -202,6 +234,7 @@ class PachangasFcRepository(
                 )
                 if (!isLocked || isCurrentUserAdmin) {
                     updates["stats"] = cleanStatsMap
+                    statsWereApplied = true
                 }
                 docRef.update(updates).await()
             } else {
@@ -218,12 +251,145 @@ class PachangasFcRepository(
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
                 ).await()
+                statsWereApplied = true
             }
+
+            val overall = cleanStats.calculateOverall()
+            if (statsWereApplied && overall >= CONSEJO_DEL_BAR_THRESHOLD) {
+                summonConsejoDelBarIfNeeded(
+                    uid = uid,
+                    fallbackClubId = if (existingSnap.exists()) existingSnap.getString("clubId") else null,
+                    offenderName = cleanName,
+                    offenderPhotoUrl = cleanPhotoUrl,
+                    offenderAvatarBase64 = cleanAvatarBase64,
+                    statsMap = cleanStatsMap,
+                    overall = overall,
+                    resetExistingVotes = statsChanged,
+                )
+            }
+
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun summonConsejoDelBarIfNeeded(
+        uid: String,
+        fallbackClubId: String?,
+        offenderName: String,
+        offenderPhotoUrl: String,
+        offenderAvatarBase64: String,
+        statsMap: Map<String, Any>,
+        overall: Int,
+        resetExistingVotes: Boolean,
+    ) {
+        try {
+            val clubIds = db.collection("clubs")
+                .whereArrayContains("memberUids", uid)
+                .get()
+                .await()
+                .documents
+                .map { it.id }
+                .ifEmpty {
+                    listOfNotNull(fallbackClubId?.takeIf { it.isNotBlank() })
+                }
+
+            for (clubId in clubIds) {
+                val caseRef = db.collection("clubs").document(clubId)
+                    .collection("consejo_del_bar").document(uid)
+                val existingCase = caseRef.get().await()
+                val alreadyActive = existingCase.exists() && existingCase.getString("status") == "ACTIVE"
+
+                if (alreadyActive && !resetExistingVotes) {
+                    caseRef.update(
+                        mapOf(
+                            "offenderName" to offenderName,
+                            "offenderPhotoUrl" to offenderPhotoUrl,
+                            "offenderAvatarBase64" to offenderAvatarBase64,
+                        )
+                    ).await()
+                } else {
+                    caseRef.set(
+                        mapOf(
+                            "clubId" to clubId,
+                            "offenderName" to offenderName,
+                            "offenderPhotoUrl" to offenderPhotoUrl,
+                            "offenderAvatarBase64" to offenderAvatarBase64,
+                            "stats" to statsMap,
+                            "overall" to overall,
+                            "votesYes" to emptyMap<String, Boolean>(),
+                            "votesNo" to emptyMap<String, Boolean>(),
+                            "status" to "ACTIVE",
+                            "createdAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("PachangasFcRepo", "No se pudo convocar al Consejo del BAR (revisa firestore.rules)", e)
+        }
+    }
+
+    suspend fun voteConsejoDelBar(
+        clubId: String,
+        offenderId: String,
+        voteYes: Boolean,
+    ): Result<Unit> {
+        var docPath = "clubs/$clubId/consejo_del_bar/$offenderId"
+        return try {
+            val uid = requireUserId()
+            require(clubId.isNotBlank() && offenderId.isNotBlank()) { "Caso inválido." }
+            val caseRef = db.collection("clubs")
+                .document(clubId)
+                .collection("consejo_del_bar")
+                .document(offenderId)
+            docPath = caseRef.path
+
+            if (voteYes) {
+                caseRef.update(
+                    FieldPath.of("votesYes", uid), true,
+                    FieldPath.of("votesNo", uid), FieldValue.delete(),
+                ).await()
+            } else {
+                caseRef.update(
+                    FieldPath.of("votesNo", uid), true,
+                    FieldPath.of("votesYes", uid), FieldValue.delete(),
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun closeConsejoDelBar(
+        clubId: String,
+        offenderId: String,
+    ): Result<Unit> {
+        var docPath = "clubs/$clubId/consejo_del_bar/$offenderId"
+        return try {
+            requireUserId()
+            require(clubId.isNotBlank() && offenderId.isNotBlank()) { "Caso inválido." }
+            val caseRef = db.collection("clubs")
+                .document(clubId)
+                .collection("consejo_del_bar")
+                .document(offenderId)
+            docPath = caseRef.path
+            caseRef.update("status", "COMPLETED").await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
     }
@@ -681,5 +847,9 @@ class PachangasFcRepository(
             handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
+    }
+
+    companion object {
+        const val CONSEJO_DEL_BAR_THRESHOLD = 85
     }
 }

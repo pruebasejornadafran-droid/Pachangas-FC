@@ -16,7 +16,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+\$');
     }
 
     function incoming() {
@@ -103,9 +103,24 @@ service cloud.firestore {
              data.inviteCode is string &&
              data.inviteCode.size() >= 4 &&
              data.inviteCode.size() <= 20 &&
-             data.inviteCode.matches('^[A-Z0-9\\-]+$') &&
+             data.inviteCode.matches('^[A-Z0-9\\-]+\$') &&
              (!('latestConvocatoriaId' in data) || (data.latestConvocatoriaId is string && isValidId(data.latestConvocatoriaId))) &&
              isValidMemberUids(data.memberUids);
+    }
+
+    function isValidConsejoCase(data) {
+      return data.clubId is string &&
+             isValidId(data.clubId) &&
+             data.offenderName is string &&
+             data.offenderName.size() >= 2 &&
+             data.offenderName.size() <= 40 &&
+             (!('offenderPhotoUrl' in data) || isValidPhotoUrl(data.offenderPhotoUrl)) &&
+             (!('offenderAvatarBase64' in data) || isValidAvatarBase64(data.offenderAvatarBase64)) &&
+             isValidStats(data.stats) &&
+             isValidStatValue(data.overall) &&
+             data.votesYes is map &&
+             data.votesNo is map &&
+             data.status in ['ACTIVE', 'COMPLETED'];
     }
 
     function isValidConvocatoria(data) {
@@ -184,7 +199,6 @@ service cloud.firestore {
                        incoming().updatedAt is timestamp &&
                        incoming().updatedAt <= request.time &&
                        (
-                         // Owner edits own profile (cannot modify statsLocked, and cannot edit stats if locked unless admin)
                          (request.auth.uid == userId &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'clubId', 'notificationsEnabled', 'stats', 'photoUrl', 'avatarBase64', 'updatedAt']) &&
                           (
@@ -192,7 +206,6 @@ service cloud.firestore {
                             existing().get('statsLocked', false) == false ||
                             !incoming().diff(existing()).affectedKeys().hasAny(['stats'])
                           )) ||
-                         // Admin edits any player's sheet (including locking stats or clearing photo)
                          (isAdmin() &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredPositions', 'stats', 'statsLocked', 'photoUrl', 'avatarBase64', 'updatedAt']))
                        );
@@ -228,19 +241,15 @@ service cloud.firestore {
                        incoming().updatedAt is timestamp &&
                        incoming().updatedAt <= request.time &&
                        (
-                         // Owner renames club
                          (request.auth.uid == existing().ownerId &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
-                         // Any member updates latestConvocatoriaId when creating a convocatoria
                          (request.auth.uid in existing().memberUids &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['latestConvocatoriaId', 'updatedAt'])) ||
-                         // New member joins using invite code
                          (!(request.auth.uid in existing().memberUids) &&
                           request.auth.uid in incoming().memberUids &&
                           incoming().memberUids.hasAll(existing().memberUids) &&
                           incoming().memberUids.size() == existing().memberUids.size() + 1 &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])) ||
-                         // Member leaves club (non-owner)
                          (request.auth.uid in existing().memberUids &&
                           request.auth.uid != existing().ownerId &&
                           !(request.auth.uid in incoming().memberUids) &&
@@ -250,6 +259,56 @@ service cloud.firestore {
                        );
 
       allow delete: if isSignedIn() && isValidId(clubId) && existing().ownerId == request.auth.uid;
+
+      // 2b. Consejo del BAR (votaciones por medias sospechosas >= 85)
+      match /consejo_del_bar/{offenderId} {
+        allow get, list: if isSignedIn() &&
+                            isValidId(clubId) &&
+                            (
+                              isAdmin() ||
+                              (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
+                               request.auth.uid in get(/databases/$(database)/documents/clubs/$(clubId)).data.memberUids)
+                            );
+
+        allow create: if isSignedIn() &&
+                         isValidId(clubId) &&
+                         isValidId(offenderId) &&
+                         offenderId == request.auth.uid &&
+                         incoming().clubId == clubId &&
+                         incoming().keys().hasAll(['clubId', 'offenderName', 'stats', 'overall', 'votesYes', 'votesNo', 'status', 'createdAt']) &&
+                         incoming().keys().hasOnly(['clubId', 'offenderName', 'offenderPhotoUrl', 'offenderAvatarBase64', 'stats', 'overall', 'votesYes', 'votesNo', 'status', 'createdAt']) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidConsejoCase(incoming()) &&
+                         exists(/databases/$(database)/documents/clubs/$(clubId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/clubs/$(clubId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+                         isValidId(clubId) &&
+                         isValidId(offenderId) &&
+                         incoming().clubId == existing().clubId &&
+                         isValidConsejoCase(incoming()) &&
+                         (
+                           (offenderId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['offenderName', 'offenderPhotoUrl', 'offenderAvatarBase64', 'stats', 'overall', 'votesYes', 'votesNo', 'status', 'createdAt'])) ||
+                           (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
+                            request.auth.uid in get(/databases/$(database)/documents/clubs/$(clubId)).data.memberUids &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['votesYes', 'votesNo']) &&
+                            incoming().votesYes.diff(existing().get('votesYes', {})).affectedKeys().hasOnly([request.auth.uid]) &&
+                            incoming().votesNo.diff(existing().get('votesNo', {})).affectedKeys().hasOnly([request.auth.uid])) ||
+                           ((isAdmin() ||
+                             (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
+                              request.auth.uid == get(/databases/$(database)/documents/clubs/$(clubId)).data.ownerId)) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(clubId) &&
+                         isValidId(offenderId) &&
+                         (isAdmin() ||
+                          (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
+                           request.auth.uid == get(/databases/$(database)/documents/clubs/$(clubId)).data.ownerId));
+      }
     }
 
     // 3. Weekly Monday convocatorias
@@ -285,15 +344,12 @@ service cloud.firestore {
                        incoming().updatedAt is timestamp &&
                        incoming().updatedAt <= request.time &&
                        (
-                         // Club member updates randomized teams, attendeeIds, or marks completed
                          (existing().status != 'COMPLETED' &&
                           request.auth.uid in existing().memberUids &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['teamA', 'teamB', 'attendeeIds', 'status', 'updatedAt'])) ||
-                         // Creator edits match details
                          (existing().status != 'COMPLETED' &&
                           request.auth.uid == existing().ownerId &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'updatedAt'])) ||
-                         // Newly joined club member syncs their UID into convocatoria memberUids
                          (!(request.auth.uid in existing().memberUids) &&
                           request.auth.uid in incoming().memberUids &&
                           incoming().memberUids.hasAll(existing().memberUids) &&
