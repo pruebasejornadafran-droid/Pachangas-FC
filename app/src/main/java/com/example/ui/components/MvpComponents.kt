@@ -180,9 +180,9 @@ fun MvpMatchCard(
                                 Column {
                                     Text(
                                         text = if (convocatoria.mvpWinnerNames.size == 1) {
-                                            "Ganador: \${convocatoria.mvpWinnerNames.first()}"
+                                            "Ganador: " + convocatoria.mvpWinnerNames.first()
                                         } else {
-                                            "Empate: \${convocatoria.mvpWinnerNames.joinToString(" y ")}"
+                                            "Empate: " + convocatoria.mvpWinnerNames.joinToString(" y ")
                                         },
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold

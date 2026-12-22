@@ -259,9 +259,9 @@ object MvpNotificationHelper {
 
         val cleanTitle = matchTitle.ifBlank { "Partido de la peña" }
         val winnerLine = if (winnerNames.size == 1) {
-            "El MVP del día es ${winnerNames.first()}."
+            "El MVP del día es " + winnerNames.first() + "."
         } else {
-            "Empate por el MVP del día: ${winnerNames.joinToString(" y ")}."
+            "Empate por el MVP del día: " + winnerNames.joinToString(" y ") + "."
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID_MVP)
