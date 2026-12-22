@@ -141,14 +141,14 @@ fun MvpMatchCard(
                     )
                     Text(
                         text = when {
-                            convocatoria.mvpVotingClosed -> "Recuento cerrado · \${convocatoria.mvpVotes.size} voto(s)"
+                            convocatoria.mvpVotingClosed -> "Recuento cerrado · " + convocatoria.mvpVotes.size + " voto(s)"
                             nowMs < openAtMs -> {
                                 val minsLeft = ((openAtMs - nowMs) / 60_000L).coerceAtLeast(1L)
-                                "Se abre en \$minsLeft min (1 h tras el inicio del partido)"
+                                "Se abre en " + minsLeft + " min (1 h tras el inicio del partido)"
                             }
                             nowMs < closeAtMs -> {
                                 val minsLeft = ((closeAtMs - nowMs) / 60_000L).coerceAtLeast(1L)
-                                "Abierta · ${convocatoria.mvpVotes.size}/${eligiblePlayers.size} votos · cierra en \$minsLeft min"
+                                "Abierta · " + convocatoria.mvpVotes.size + "/" + eligiblePlayers.size + " votos · cierra en " + minsLeft + " min"
                             }
                             else -> "Tiempo cumplido · cerrando recuento..."
                         },

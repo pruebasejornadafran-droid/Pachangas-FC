@@ -360,6 +360,15 @@ fun ConvocatoriasScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(50.dp)
+                                        .testTag("add_substitute_button"),
+                                        contentPadding = PaddingValues(horizontal = 8.dp)OutlinedButton(
+                                    onClick = { showSubstituteDialog = true },
+                                    enabled = !isCompleted && !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
                                         .testTag("add_substitute_button")
                                 ) {
                                     Icon(Icons.Rounded.PersonAddAlt1, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -370,12 +379,13 @@ fun ConvocatoriasScreen(
                                     onClick = { onGenerateTeams(selectedConvocatoria, attendees, balanceByRating) },
                                     enabled = canGenerateTeams && !isBusy,
                                     shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = PitchEmerald,
                                         contentColor = Color.White
                                     ),
                                     modifier = Modifier
-                                        .weight(1.3f)
+                                        .weight(1.15f)
                                         .height(50.dp)
                                         .testTag("generate_teams_button")
                                 ) {
