@@ -2,7 +2,6 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global safety net: deny everything by default
     match /{document=**} {
       allow read, write: if false;
     }
@@ -16,7 +15,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+\$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('[a-zA-Z0-9_-]+');
     }
 
     function incoming() {
@@ -25,6 +24,16 @@ service cloud.firestore {
 
     function existing() {
       return resource.data;
+    }
+
+    function isClubMember(clubId) {
+      return exists(/databases/$(database)/documents/clubs/$(clubId)) &&
+             request.auth.uid in get(/databases/$(database)/documents/clubs/$(clubId)).data.memberUids;
+    }
+
+    function isClubOwner(clubId) {
+      return exists(/databases/$(database)/documents/clubs/$(clubId)) &&
+             request.auth.uid == get(/databases/$(database)/documents/clubs/$(clubId)).data.ownerId;
     }
 
     function isValidPositionList(positions) {
@@ -69,14 +78,6 @@ service cloud.firestore {
              isValidStatValue(stats.fisico);
     }
 
-    function isValidPhotoUrl(url) {
-      return url is string && url.size() <= 500;
-    }
-
-    function isValidAvatarBase64(b64) {
-      return b64 is string && b64.size() <= 45000;
-    }
-
     function isValidPlayer(data) {
       return data.userId is string &&
              data.userId.size() >= 1 &&
@@ -88,8 +89,8 @@ service cloud.firestore {
              (!('clubId' in data) || (data.clubId is string && isValidId(data.clubId))) &&
              (!('stats' in data) || isValidStats(data.stats)) &&
              (!('statsLocked' in data) || data.statsLocked is bool) &&
-             (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl)) &&
-             (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             (!('avatarBase64' in data) || (data.avatarBase64 is string && data.avatarBase64.size() <= 45000)) &&
              data.notificationsEnabled is bool;
     }
 
@@ -103,7 +104,7 @@ service cloud.firestore {
              data.inviteCode is string &&
              data.inviteCode.size() >= 4 &&
              data.inviteCode.size() <= 20 &&
-             data.inviteCode.matches('^[A-Z0-9\\-]+\$') &&
+             data.inviteCode.matches('[A-Z0-9-]+') &&
              (!('latestConvocatoriaId' in data) || (data.latestConvocatoriaId is string && isValidId(data.latestConvocatoriaId))) &&
              isValidMemberUids(data.memberUids);
     }
@@ -114,8 +115,8 @@ service cloud.firestore {
              data.offenderName is string &&
              data.offenderName.size() >= 2 &&
              data.offenderName.size() <= 40 &&
-             (!('offenderPhotoUrl' in data) || isValidPhotoUrl(data.offenderPhotoUrl)) &&
-             (!('offenderAvatarBase64' in data) || isValidAvatarBase64(data.offenderAvatarBase64)) &&
+             (!('offenderPhotoUrl' in data) || (data.offenderPhotoUrl is string && data.offenderPhotoUrl.size() <= 500)) &&
+             (!('offenderAvatarBase64' in data) || (data.offenderAvatarBase64 is string && data.offenderAvatarBase64.size() <= 45000)) &&
              isValidStats(data.stats) &&
              isValidStatValue(data.overall) &&
              data.votesYes is map &&
@@ -162,19 +163,17 @@ service cloud.firestore {
              data.displayName.size() <= 40 &&
              isValidPositionList(data.preferredPositions) &&
              (!('stats' in data) || isValidStats(data.stats)) &&
-             (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl)) &&
-             (!('avatarBase64' in data) || isValidAvatarBase64(data.avatarBase64)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             (!('avatarBase64' in data) || (data.avatarBase64 is string && data.avatarBase64.size() <= 45000)) &&
              data.guest is bool &&
              data.attendanceStatus in ['CONFIRMED', 'DECLINED'];
     }
 
-    // 0. App administrators (only manageable from Firebase Console)
     match /admins/{userId} {
       allow get: if isSignedIn() && request.auth.uid == userId;
       allow list, create, update, delete: if false;
     }
 
-    // 1. Player profiles (owner + app admins)
     match /players/{userId} {
       allow get, list: if isSignedIn() && (request.auth.uid == userId || isAdmin());
 
@@ -213,7 +212,6 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
 
-    // 2. Shared clubs / peñas
     match /clubs/{clubId} {
       allow get: if isSignedIn() && isValidId(clubId);
       allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
@@ -260,15 +258,10 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() && isValidId(clubId) && existing().ownerId == request.auth.uid;
 
-      // 2b. Consejo del BAR (votaciones por medias sospechosas >= 85)
       match /consejo_del_bar/{offenderId} {
         allow get, list: if isSignedIn() &&
                             isValidId(clubId) &&
-                            (
-                              isAdmin() ||
-                              (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
-                               request.auth.uid in get(/databases/$(database)/documents/clubs/$(clubId)).data.memberUids)
-                            );
+                            (isAdmin() || isClubMember(clubId));
 
         allow create: if isSignedIn() &&
                          isValidId(clubId) &&
@@ -280,8 +273,7 @@ service cloud.firestore {
                          incoming().createdAt is timestamp &&
                          incoming().createdAt <= request.time &&
                          isValidConsejoCase(incoming()) &&
-                         exists(/databases/$(database)/documents/clubs/$(clubId)) &&
-                         request.auth.uid in get(/databases/$(database)/documents/clubs/$(clubId)).data.memberUids;
+                         isClubMember(clubId);
 
         allow update: if isSignedIn() &&
                          isValidId(clubId) &&
@@ -291,33 +283,25 @@ service cloud.firestore {
                          (
                            (offenderId == request.auth.uid &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['offenderName', 'offenderPhotoUrl', 'offenderAvatarBase64', 'stats', 'overall', 'votesYes', 'votesNo', 'status', 'createdAt'])) ||
-                           (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
-                            request.auth.uid in get(/databases/$(database)/documents/clubs/$(clubId)).data.memberUids &&
-                            incoming().diff(existing()).affectedKeys().hasOnly(['votesYes', 'votesNo']) &&
-                            incoming().votesYes.diff(existing().get('votesYes', {})).affectedKeys().hasOnly([request.auth.uid]) &&
-                            incoming().votesNo.diff(existing().get('votesNo', {})).affectedKeys().hasOnly([request.auth.uid])) ||
-                           ((isAdmin() ||
-                             (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
-                              request.auth.uid == get(/databases/$(database)/documents/clubs/$(clubId)).data.ownerId)) &&
+                           (isClubMember(clubId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['votesYes', 'votesNo'])) ||
+                           ((isAdmin() || isClubOwner(clubId)) &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['status']))
                          );
 
         allow delete: if isSignedIn() &&
                          isValidId(clubId) &&
                          isValidId(offenderId) &&
-                         (isAdmin() ||
-                          (exists(/databases/$(database)/documents/clubs/$(clubId)) &&
-                           request.auth.uid == get(/databases/$(database)/documents/clubs/$(clubId)).data.ownerId));
+                         (isAdmin() || isClubOwner(clubId));
       }
     }
 
-    // 3. Weekly Monday convocatorias
     match /convocatorias/{convocatoriaId} {
       allow get: if isSignedIn() &&
                     isValidId(convocatoriaId) &&
                     (isAdmin() ||
                      request.auth.uid in existing().memberUids ||
-                     request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids);
+                     isClubMember(existing().clubId));
       allow list: if isSignedIn() && (isAdmin() || request.auth.uid in resource.data.memberUids);
 
       allow create: if isSignedIn() &&
@@ -332,8 +316,7 @@ service cloud.firestore {
                        incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp &&
                        incoming().updatedAt <= request.time &&
-                       exists(/databases/$(database)/documents/clubs/$(incoming().clubId)) &&
-                       request.auth.uid in get(/databases/$(database)/documents/clubs/$(incoming().clubId)).data.memberUids;
+                       isClubMember(incoming().clubId);
 
       allow update: if isSignedIn() &&
                        isValidId(convocatoriaId) &&
@@ -355,12 +338,11 @@ service cloud.firestore {
                           incoming().memberUids.hasAll(existing().memberUids) &&
                           incoming().memberUids.size() == existing().memberUids.size() + 1 &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
-                          request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids)
+                          isClubMember(existing().clubId))
                        );
 
       allow delete: if isSignedIn() && isValidId(convocatoriaId) && existing().ownerId == request.auth.uid;
 
-      // 4. Attendees (registered confirmations + manual guest substitutes)
       match /attendees/{attendeeId} {
         allow get: if isSignedIn() &&
                       isValidId(convocatoriaId) &&
@@ -369,7 +351,7 @@ service cloud.firestore {
                         resource == null ||
                         isAdmin() ||
                         request.auth.uid in existing().memberUids ||
-                        request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids
+                        isClubMember(existing().clubId)
                       );
         allow list: if isSignedIn() && (isAdmin() || request.auth.uid in resource.data.memberUids);
 
@@ -419,7 +401,7 @@ service cloud.firestore {
                             incoming().memberUids.hasAll(existing().memberUids) &&
                             incoming().memberUids.size() == existing().memberUids.size() + 1 &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
-                            request.auth.uid in get(/databases/$(database)/documents/clubs/$(existing().clubId)).data.memberUids)
+                            isClubMember(existing().clubId))
                          );
 
         allow delete: if isSignedIn() &&
