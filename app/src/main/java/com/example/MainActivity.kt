@@ -50,8 +50,11 @@ import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.PachangasFcRepository
+import com.example.model.AttendanceStatus
 import com.example.model.ConvocatoriaStatus
 import com.example.model.UiState
+import com.example.notifications.MvpNotificationHelper
 import com.example.notifications.NotificationHelper
 import com.example.ui.PachangasFcViewModel
 import com.example.ui.auth.AuthScreen
@@ -67,6 +70,7 @@ import com.example.ui.theme.PachangasFcTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import java.util.concurrent.TimeUnit
 
 private enum class MainTab(val label: String) {
     CONVOCATORIAS("Partidos"),
@@ -82,18 +86,25 @@ private fun tabIcon(tab: MainTab, selected: Boolean): ImageVector = when (tab) {
 
 class MainActivity : ComponentActivity() {
     private var pendingConvocatoriaId by mutableStateOf<String?>(null)
+    private var pendingOpenMvpVoting by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         NotificationHelper.ensureChannel(this)
+        MvpNotificationHelper.ensureChannel(this)
         pendingConvocatoriaId = intent?.getStringExtra(NotificationHelper.EXTRA_CONVOCATORIA_ID)
+        pendingOpenMvpVoting = intent?.getBooleanExtra(MvpNotificationHelper.EXTRA_OPEN_MVP_VOTING, false) == true
 
         setContent {
             PachangasFcTheme {
                 AppContent(
                     deepLinkConvocatoriaId = pendingConvocatoriaId,
-                    onConsumeDeepLink = { pendingConvocatoriaId = null }
+                    deepLinkOpenMvpVoting = pendingOpenMvpVoting,
+                    onConsumeDeepLink = {
+                        pendingConvocatoriaId = null
+                        pendingOpenMvpVoting = false
+                    }
                 )
             }
         }
@@ -106,12 +117,16 @@ class MainActivity : ComponentActivity() {
         if (!convId.isNullOrBlank()) {
             pendingConvocatoriaId = convId
         }
+        if (intent.getBooleanExtra(MvpNotificationHelper.EXTRA_OPEN_MVP_VOTING, false)) {
+            pendingOpenMvpVoting = true
+        }
     }
 }
 
 @Composable
 fun AppContent(
     deepLinkConvocatoriaId: String?,
+    deepLinkOpenMvpVoting: Boolean,
     onConsumeDeepLink: () -> Unit,
 ) {
     val auth = remember { Firebase.auth }
@@ -136,6 +151,7 @@ fun AppContent(
             defaultDisplayName = user.displayName.orEmpty(),
             defaultPhotoUrl = user.photoUrl?.toString().orEmpty(),
             deepLinkConvocatoriaId = deepLinkConvocatoriaId,
+            deepLinkOpenMvpVoting = deepLinkOpenMvpVoting,
             onConsumeDeepLink = onConsumeDeepLink,
         )
     }
@@ -147,6 +163,7 @@ private fun AuthenticatedShell(
     defaultDisplayName: String,
     defaultPhotoUrl: String,
     deepLinkConvocatoriaId: String?,
+    deepLinkOpenMvpVoting: Boolean,
     onConsumeDeepLink: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -163,6 +180,7 @@ private fun AuthenticatedShell(
     val clubsState by viewModel.clubsState.collectAsStateWithLifecycle()
     val consejoCasesState by viewModel.consejoCasesState.collectAsStateWithLifecycle()
     val convocatoriasState by viewModel.convocatoriasState.collectAsStateWithLifecycle()
+    val mvpRanking by viewModel.mvpRankingState.collectAsStateWithLifecycle()
     val attendeesState by viewModel.attendeesState.collectAsStateWithLifecycle()
     val selectedConvId by viewModel.selectedConvocatoriaId.collectAsStateWithLifecycle()
     val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
@@ -171,6 +189,7 @@ private fun AuthenticatedShell(
     var currentTab by remember { mutableStateOf(MainTab.CONVOCATORIAS) }
     var dismissedCaseKeys by remember { mutableStateOf(setOf<String>()) }
     var manuallyOpenedCaseKey by remember { mutableStateOf<String?>(null) }
+    var openMvpDialogSignal by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(actionMessage) {
@@ -181,9 +200,14 @@ private fun AuthenticatedShell(
         }
     }
 
-    LaunchedEffect(deepLinkConvocatoriaId) {
-        if (!deepLinkConvocatoriaId.isNullOrBlank()) {
-            viewModel.selectConvocatoria(deepLinkConvocatoriaId)
+    LaunchedEffect(deepLinkConvocatoriaId, deepLinkOpenMvpVoting) {
+        if (!deepLinkConvocatoriaId.isNullOrBlank() || deepLinkOpenMvpVoting) {
+            if (!deepLinkConvocatoriaId.isNullOrBlank()) {
+                viewModel.selectConvocatoria(deepLinkConvocatoriaId)
+            }
+            if (deepLinkOpenMvpVoting) {
+                openMvpDialogSignal = true
+            }
             currentTab = MainTab.CONVOCATORIAS
             onConsumeDeepLink()
         }
@@ -192,6 +216,8 @@ private fun AuthenticatedShell(
     LaunchedEffect(convocatoriasState, profileState) {
         val profile = (profileState as? UiState.Success)?.data
         val convs = (convocatoriasState as? UiState.Success)?.data.orEmpty()
+        val nowMs = System.currentTimeMillis()
+
         if (profile != null && profile.notificationsEnabled) {
             val latestOpen = convs.firstOrNull {
                 ConvocatoriaStatus.fromRaw(it.status) == ConvocatoriaStatus.OPEN
@@ -202,6 +228,25 @@ private fun AuthenticatedShell(
                     convocatoriaId = latestOpen.id,
                     title = "Nueva convocatoria: ${latestOpen.title}",
                     body = "${formatMatchDate(latestOpen.matchDateEpochMs)} · Toca para confirmar tu asistencia"
+                )
+            }
+        }
+
+        convs.forEach { conv ->
+            MvpNotificationHelper.syncDeadlineAlarm(context, conv)
+            val isRecentMatch = conv.matchDateEpochMs > 0L &&
+                nowMs <= conv.matchDateEpochMs + TimeUnit.DAYS.toMillis(7)
+            if (profile != null &&
+                profile.notificationsEnabled &&
+                conv.mvpVotingClosed &&
+                conv.mvpWinnerNames.isNotEmpty() &&
+                isRecentMatch
+            ) {
+                MvpNotificationHelper.showMvpWinnerNotification(
+                    context = context,
+                    convocatoriaId = conv.id,
+                    matchTitle = conv.title,
+                    winnerNames = conv.mvpWinnerNames,
                 )
             }
         }
@@ -284,6 +329,44 @@ private fun AuthenticatedShell(
                                 }
                             }
                         } else {
+                            val convocatorias = (convocatoriasState as? UiState.Success)?.data.orEmpty()
+                            val selectedConv = convocatorias.firstOrNull { it.id == selectedConvId } ?: convocatorias.firstOrNull()
+                            val attendeesLoaded = attendeesState is UiState.Success
+                            val attendees = (attendeesState as? UiState.Success)?.data.orEmpty()
+
+                            LaunchedEffect(selectedConv, attendees, attendeesLoaded, profile.notificationsEnabled) {
+                                if (selectedConv != null && attendeesLoaded) {
+                                    val eligiblePlayers = attendees.filter {
+                                        !it.guest &&
+                                            it.userId.isNotBlank() &&
+                                            AttendanceStatus.fromRaw(it.attendanceStatus) == AttendanceStatus.CONFIRMED
+                                    }
+                                    val isConfirmedRegistered = eligiblePlayers.any { it.userId == currentUserId }
+                                    val hasAlreadyVoted = currentUserId in selectedConv.mvpVotes.keys
+
+                                    MvpNotificationHelper.syncVoteReminderAlarm(
+                                        context = context,
+                                        convocatoria = selectedConv,
+                                        isConfirmedRegisteredAttendee = profile.notificationsEnabled && isConfirmedRegistered,
+                                        hasAlreadyVoted = hasAlreadyVoted,
+                                    )
+
+                                    if (!selectedConv.mvpVotingClosed && selectedConv.matchDateEpochMs > 0L) {
+                                        val eligibleIds = eligiblePlayers.map { it.userId }.toSet()
+                                        val allVoted = eligibleIds.isNotEmpty() && eligibleIds.all { it in selectedConv.mvpVotes.keys }
+                                        val deadlineReached = System.currentTimeMillis() >=
+                                            selectedConv.matchDateEpochMs + PachangasFcRepository.MVP_VOTING_CLOSE_DELAY_MS
+                                        if (allVoted || deadlineReached) {
+                                            viewModel.finalizeMvpVotingIfReady(
+                                                convocatoria = selectedConv,
+                                                attendees = attendees,
+                                                forceClose = false,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             val activeConsejoCases = (consejoCasesState as? UiState.Success)?.data.orEmpty()
                             val pendingCase = remember(activeConsejoCases, dismissedCaseKeys, manuallyOpenedCaseKey, currentUserId) {
                                 if (manuallyOpenedCaseKey != null) {
@@ -337,9 +420,6 @@ private fun AuthenticatedShell(
                                     BackHandler { currentTab = MainTab.CONVOCATORIAS }
                                 }
 
-                                val convocatorias = (convocatoriasState as? UiState.Success)?.data.orEmpty()
-                                val selectedConv = convocatorias.firstOrNull { it.id == selectedConvId } ?: convocatorias.firstOrNull()
-                                val attendees = (attendeesState as? UiState.Success)?.data.orEmpty()
                                 val allPlayers = (allPlayersState as? UiState.Success)?.data.orEmpty()
                                 val useRail = LocalConfiguration.current.screenWidthDp >= 600
 
@@ -412,8 +492,13 @@ private fun AuthenticatedShell(
                                                     convocatorias = convocatorias,
                                                     selectedConvocatoria = selectedConv,
                                                     attendees = attendees,
+                                                    attendeesLoaded = attendeesLoaded,
+                                                    isAdmin = isAdmin,
+                                                    mvpRanking = mvpRanking,
+                                                    openMvpDialogSignal = openMvpDialogSignal,
                                                     isBusy = isBusy,
                                                     contentPadding = innerPadding,
+                                                    onConsumeOpenMvpSignal = { openMvpDialogSignal = false },
                                                     onSelectConvocatoria = { viewModel.selectConvocatoria(it) },
                                                     onCreateConvocatoria = { club, title, loc, dateMs, minP ->
                                                         viewModel.createConvocatoria(club, title, loc, dateMs, minP)
@@ -430,6 +515,12 @@ private fun AuthenticatedShell(
                                                     onGenerateTeams = { conv, attList, balanceByRating ->
                                                         viewModel.generateRandomTeams(conv, attList, balanceByRating)
                                                         currentTab = MainTab.EQUIPOS
+                                                    },
+                                                    onVoteMvp = { conv, attList, candidateUid ->
+                                                        viewModel.voteMvp(conv, attList, candidateUid)
+                                                    },
+                                                    onFinalizeMvp = { conv, attList, forceClose ->
+                                                        viewModel.finalizeMvpVotingIfReady(conv, attList, forceClose)
                                                     },
                                                     onTriggerNotification = { conv ->
                                                         NotificationHelper.showConvocatoriaNotification(

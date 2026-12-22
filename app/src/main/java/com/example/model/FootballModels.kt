@@ -181,8 +181,18 @@ data class Convocatoria(
     val attendeeIds: List<String> = emptyList(),
     val teamA: List<TeamSlot> = emptyList(),
     val teamB: List<TeamSlot> = emptyList(),
+    val mvpVotes: Map<String, String> = emptyMap(),
+    val mvpWinnerIds: List<String> = emptyList(),
+    val mvpWinnerNames: List<String> = emptyList(),
+    val mvpVotingClosed: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+data class MvpRankingEntry(
+    val userId: String,
+    val displayName: String,
+    val mvpCount: Int,
 )
 
 @Keep

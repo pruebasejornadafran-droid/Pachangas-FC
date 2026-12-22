@@ -11,6 +11,7 @@ import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
 import com.example.model.FootballClub
 import com.example.model.MatchAttendee
+import com.example.model.MvpRankingEntry
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
 import com.example.model.PlayerStats
@@ -146,6 +147,48 @@ class PachangasFcViewModel(
             initialValue = UiState.Loading
         )
 
+    val mvpRankingState: StateFlow<List<MvpRankingEntry>> = combine(convocatoriasState, clubsState) { convState, clubState ->
+        val convs = (convState as? UiState.Success)?.data.orEmpty()
+        val activeClubId = (clubState as? UiState.Success)?.data?.firstOrNull()?.id
+        val scopedConvs = if (activeClubId != null) {
+            convs.filter { it.clubId == activeClubId }
+        } else {
+            convs
+        }
+
+        val counts = mutableMapOf<String, Int>()
+        val latestName = mutableMapOf<String, String>()
+
+        scopedConvs
+            .filter { it.mvpVotingClosed && it.mvpWinnerIds.isNotEmpty() }
+            .sortedBy { it.matchDateEpochMs }
+            .forEach { conv ->
+                conv.mvpWinnerIds.forEachIndexed { index, uid ->
+                    if (uid.isNotBlank()) {
+                        counts[uid] = (counts[uid] ?: 0) + 1
+                        val name = conv.mvpWinnerNames.getOrNull(index)?.takeIf { it.isNotBlank() }
+                        if (name != null) {
+                            latestName[uid] = name
+                        }
+                    }
+                }
+            }
+
+        counts.entries
+            .map { (uid, total) ->
+                MvpRankingEntry(
+                    userId = uid,
+                    displayName = latestName[uid] ?: "Jugador",
+                    mvpCount = total,
+                )
+            }
+            .sortedWith(compareByDescending<MvpRankingEntry> { it.mvpCount }.thenBy { it.displayName.lowercase() })
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList()
+    )
+
     val attendeesState: StateFlow<UiState<List<MatchAttendee>>> = _selectedConvocatoriaId
         .flatMapLatest { convId ->
             if (convId.isNullOrBlank()) {
@@ -234,6 +277,50 @@ class PachangasFcViewModel(
                 onClosed()
             }.onFailure { err ->
                 _actionMessage.value = err.localizedMessage ?: "Error al cerrar el caso"
+            }
+        }
+    }
+
+    fun voteMvp(
+        convocatoria: Convocatoria,
+        attendees: List<MatchAttendee>,
+        candidateUserId: String,
+        onVoted: () -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.voteMvp(convocatoria, attendees, candidateUserId)
+            _isBusy.value = false
+            result.onSuccess { closedNow ->
+                _actionMessage.value = if (closedNow) {
+                    "¡Voto enviado! Votación cerrada: ya tenemos MVP del día"
+                } else {
+                    "¡Voto de MVP registrado!"
+                }
+                onVoted()
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "No se pudo registrar tu voto de MVP"
+            }
+        }
+    }
+
+    fun finalizeMvpVotingIfReady(
+        convocatoria: Convocatoria,
+        attendees: List<MatchAttendee>,
+        forceClose: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            if (forceClose) _isBusy.value = true
+            val result = repository.finalizeMvpVotingIfReady(convocatoria, attendees, forceClose)
+            if (forceClose) _isBusy.value = false
+            result.onSuccess { closedNow ->
+                if (closedNow && forceClose) {
+                    _actionMessage.value = "Votación del MVP cerrada y recuento actualizado"
+                }
+            }.onFailure { err ->
+                if (forceClose) {
+                    _actionMessage.value = err.localizedMessage ?: "No se pudo cerrar la votación del MVP"
+                }
             }
         }
     }

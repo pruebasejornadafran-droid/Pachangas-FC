@@ -30,6 +30,10 @@
         <receiver
             android:name=".notifications.MondayReminderReceiver"
             android:exported="false" />
+            
+        <receiver
+            android:name="com.example.notifications.MvpAlarmReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

@@ -144,7 +144,11 @@ service cloud.firestore {
              data.status in ['OPEN', 'TEAMS_READY', 'COMPLETED'] &&
              (!('attendeeIds' in data) || isValidAttendeeIds(data.attendeeIds)) &&
              (!('teamA' in data) || isValidTeamList(data.teamA)) &&
-             (!('teamB' in data) || isValidTeamList(data.teamB));
+             (!('teamB' in data) || isValidTeamList(data.teamB)) &&
+             (!('mvpVotes' in data) || data.mvpVotes is map) &&
+             (!('mvpWinnerIds' in data) || (data.mvpWinnerIds is list && data.mvpWinnerIds.size() <= 30)) &&
+             (!('mvpWinnerNames' in data) || (data.mvpWinnerNames is list && data.mvpWinnerNames.size() <= 30)) &&
+             (!('mvpVotingClosed' in data) || data.mvpVotingClosed is bool);
     }
 
     function isValidAttendee(data) {
@@ -311,7 +315,7 @@ service cloud.firestore {
                        request.auth.uid in incoming().memberUids &&
                        incoming().status == 'OPEN' &&
                        incoming().keys().hasAll(['clubId', 'ownerId', 'memberUids', 'title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['clubId', 'ownerId', 'memberUids', 'title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'attendeeIds', 'teamA', 'teamB', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['clubId', 'ownerId', 'memberUids', 'title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'attendeeIds', 'teamA', 'teamB', 'mvpVotes', 'mvpWinnerIds', 'mvpWinnerNames', 'mvpVotingClosed', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp &&
                        incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp &&
@@ -333,6 +337,10 @@ service cloud.firestore {
                          (existing().status != 'COMPLETED' &&
                           request.auth.uid == existing().ownerId &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['title', 'location', 'matchDateEpochMs', 'minPlayers', 'status', 'updatedAt'])) ||
+                         ((isAdmin() ||
+                           (request.auth.uid in existing().memberUids &&
+                            existing().get('mvpVotingClosed', false) == false)) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['mvpVotes', 'mvpWinnerIds', 'mvpWinnerNames', 'mvpVotingClosed', 'updatedAt'])) ||
                          (!(request.auth.uid in existing().memberUids) &&
                           request.auth.uid in incoming().memberUids &&
                           incoming().memberUids.hasAll(existing().memberUids) &&

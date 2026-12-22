@@ -394,6 +394,175 @@ class PachangasFcRepository(
         }
     }
 
+    suspend fun voteMvp(
+        convocatoria: Convocatoria,
+        attendees: List<MatchAttendee>,
+        candidateUserId: String,
+    ): Result<Boolean> {
+        val docPath = "convocatorias/${convocatoria.id}"
+        return try {
+            val uid = requireUserId()
+            val nowMs = System.currentTimeMillis()
+            require(nowMs >= convocatoria.matchDateEpochMs + MVP_VOTING_OPEN_DELAY_MS) {
+                "La votación del MVP se abre 1 hora después de la hora del partido."
+            }
+
+            val eligiblePlayers = attendees.filter {
+                !it.guest &&
+                    it.userId.isNotBlank() &&
+                    AttendanceStatus.fromRaw(it.attendanceStatus) == AttendanceStatus.CONFIRMED
+            }
+            val eligibleIds = eligiblePlayers.map { it.userId }.toSet()
+            require(uid in eligibleIds) {
+                "Solo los jugadores confirmados con cuenta que asistieron pueden votar el MVP."
+            }
+            require(candidateUserId in eligibleIds) {
+                "El jugador seleccionado no está en la lista de asistentes elegibles."
+            }
+            if (eligibleIds.size > 1) {
+                require(candidateUserId != uid) { "No puedes votarte a ti mismo como MVP." }
+            }
+
+            val nameByUid = buildPlayerNameLookup(convocatoria, eligiblePlayers)
+            val convRef = db.collection("convocatorias").document(convocatoria.id)
+
+            val closedNow = db.runTransaction { transaction ->
+                val snap = transaction.get(convRef)
+                val alreadyClosed = snap.getBoolean("mvpVotingClosed") == true
+                if (alreadyClosed) {
+                    throw IllegalStateException("La votación del MVP ya está cerrada.")
+                }
+
+                val currentVotes = extractStringMap(snap.get("mvpVotes"))
+                val updatedVotes = currentVotes.toMutableMap().apply {
+                    put(uid, candidateUserId)
+                }
+
+                val allVoted = eligibleIds.isNotEmpty() && eligibleIds.all { it in updatedVotes.keys }
+                val deadlineReached = nowMs >= convocatoria.matchDateEpochMs + MVP_VOTING_CLOSE_DELAY_MS
+                val shouldClose = allVoted || deadlineReached
+
+                val updates = mutableMapOf<String, Any>(
+                    "mvpVotes" to updatedVotes,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                if (shouldClose) {
+                    val (winnerIds, winnerNames) = computeMvpWinners(updatedVotes, nameByUid)
+                    updates["mvpWinnerIds"] = winnerIds
+                    updates["mvpWinnerNames"] = winnerNames
+                    updates["mvpVotingClosed"] = true
+                }
+                transaction.update(convRef, updates)
+                shouldClose
+            }.await()
+
+            Result.success(closedNow)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun finalizeMvpVotingIfReady(
+        convocatoria: Convocatoria,
+        attendees: List<MatchAttendee>,
+        forceClose: Boolean = false,
+    ): Result<Boolean> {
+        val docPath = "convocatorias/${convocatoria.id}"
+        return try {
+            requireUserId()
+            if (convocatoria.mvpVotingClosed) return Result.success(false)
+
+            val nowMs = System.currentTimeMillis()
+            val eligiblePlayers = attendees.filter {
+                !it.guest &&
+                    it.userId.isNotBlank() &&
+                    AttendanceStatus.fromRaw(it.attendanceStatus) == AttendanceStatus.CONFIRMED
+            }
+            val eligibleIds = eligiblePlayers.map { it.userId }.toSet()
+            val deadlineReached = nowMs >= convocatoria.matchDateEpochMs + MVP_VOTING_CLOSE_DELAY_MS
+            val nameByUid = buildPlayerNameLookup(convocatoria, eligiblePlayers)
+
+            val convRef = db.collection("convocatorias").document(convocatoria.id)
+            val closedNow = db.runTransaction { transaction ->
+                val snap = transaction.get(convRef)
+                if (snap.getBoolean("mvpVotingClosed") == true) return@runTransaction false
+
+                val currentVotes = extractStringMap(snap.get("mvpVotes"))
+                val allVoted = eligibleIds.isNotEmpty() && eligibleIds.all { it in currentVotes.keys }
+                val shouldClose = forceClose || allVoted || deadlineReached
+                if (!shouldClose) return@runTransaction false
+
+                val (winnerIds, winnerNames) = computeMvpWinners(currentVotes, nameByUid)
+                transaction.update(
+                    convRef,
+                    mapOf(
+                        "mvpWinnerIds" to winnerIds,
+                        "mvpWinnerNames" to winnerNames,
+                        "mvpVotingClosed" to true,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                )
+                true
+            }.await()
+
+            Result.success(closedNow)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    private fun extractStringMap(raw: Any?): Map<String, String> {
+        val map = raw as? Map<*, *> ?: return emptyMap()
+        val result = mutableMapOf<String, String>()
+        for ((k, v) in map) {
+            val key = k as? String ?: continue
+            val value = v as? String ?: continue
+            if (key.isNotBlank() && value.isNotBlank()) {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    private fun buildPlayerNameLookup(
+        convocatoria: Convocatoria,
+        eligiblePlayers: List<MatchAttendee>,
+    ): Map<String, String> {
+        val lookup = mutableMapOf<String, String>()
+        (convocatoria.teamA + convocatoria.teamB).forEach { slot ->
+            if (!slot.guest && slot.playerId.isNotBlank() && slot.displayName.isNotBlank()) {
+                lookup[slot.playerId] = slot.displayName
+            }
+        }
+        eligiblePlayers.forEach { att ->
+            if (att.userId.isNotBlank() && att.displayName.isNotBlank()) {
+                lookup[att.userId] = att.displayName
+            }
+        }
+        return lookup
+    }
+
+    private fun computeMvpWinners(
+        votes: Map<String, String>,
+        nameByUid: Map<String, String>,
+    ): Pair<List<String>, List<String>> {
+        if (votes.isEmpty()) return emptyList<String>() to emptyList()
+        val counts = votes.values.groupingBy { it }.eachCount()
+        val maxVotes = counts.values.maxOrNull() ?: return emptyList<String>() to emptyList()
+        val winnerIds = counts
+            .filterValues { it == maxVotes }
+            .keys
+            .sortedBy { nameByUid[it]?.lowercase() ?: it }
+        val winnerNames = winnerIds.map { uid -> nameByUid[uid] ?: "Jugador" }
+        return winnerIds to winnerNames
+    }
+
     suspend fun adminUpdatePlayerProfile(
         targetUserId: String,
         displayName: String,
@@ -851,5 +1020,7 @@ class PachangasFcRepository(
 
     companion object {
         const val CONSEJO_DEL_BAR_THRESHOLD = 85
+        const val MVP_VOTING_OPEN_DELAY_MS = 60L * 60L * 1000L
+        const val MVP_VOTING_CLOSE_DELAY_MS = 2L * 60L * 60L * 1000L
     }
 }

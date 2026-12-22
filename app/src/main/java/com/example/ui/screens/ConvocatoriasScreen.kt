@@ -54,6 +54,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,16 +73,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.PachangasFcRepository
 import com.example.model.AttendanceStatus
 import com.example.model.Convocatoria
 import com.example.model.ConvocatoriaStatus
 import com.example.model.FootballClub
 import com.example.model.MatchAttendee
+import com.example.model.MvpRankingEntry
 import com.example.model.PlayerPosition
 import com.example.model.PlayerProfile
 import com.example.notifications.NotificationHelper
 import com.example.ui.components.AttendanceProgressBar
 import com.example.ui.components.DualPositionSelector
+import com.example.ui.components.MvpMatchCard
+import com.example.ui.components.MvpSeasonRankingCard
+import com.example.ui.components.MvpVotingDialog
 import com.example.ui.components.OverallBadge
 import com.example.ui.components.PlayerAvatar
 import com.example.ui.components.PositionBadge
@@ -102,19 +108,27 @@ fun ConvocatoriasScreen(
     convocatorias: List<Convocatoria>,
     selectedConvocatoria: Convocatoria?,
     attendees: List<MatchAttendee>,
+    attendeesLoaded: Boolean,
+    isAdmin: Boolean,
+    mvpRanking: List<MvpRankingEntry>,
+    openMvpDialogSignal: Boolean,
     isBusy: Boolean,
     contentPadding: PaddingValues,
+    onConsumeOpenMvpSignal: () -> Unit,
     onSelectConvocatoria: (String) -> Unit,
     onCreateConvocatoria: (FootballClub, String, String, Long, Int) -> Unit,
     onConfirmAttendance: (Convocatoria, Boolean) -> Unit,
     onAddSubstitute: (Convocatoria, String, PlayerPosition, PlayerPosition?, Int) -> Unit,
     onRemoveAttendee: (String, String) -> Unit,
     onGenerateTeams: (Convocatoria, List<MatchAttendee>, Boolean) -> Unit,
+    onVoteMvp: (Convocatoria, List<MatchAttendee>, String) -> Unit,
+    onFinalizeMvp: (Convocatoria, List<MatchAttendee>, Boolean) -> Unit,
     onTriggerNotification: (Convocatoria) -> Unit,
 ) {
     val context = LocalContext.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var showSubstituteDialog by remember { mutableStateOf(false) }
+    var showMvpVoteDialog by remember { mutableStateOf(false) }
     var balanceByRating by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -129,11 +143,26 @@ fun ConvocatoriasScreen(
     val confirmedAttendees = remember(attendees) {
         attendees.filter { AttendanceStatus.fromRaw(it.attendanceStatus) == AttendanceStatus.CONFIRMED }
     }
+    val eligibleMvpPlayers = remember(confirmedAttendees) {
+        confirmedAttendees.filter { !it.guest && it.userId.isNotBlank() }
+    }
     val declinedAttendees = remember(attendees) {
         attendees.filter { AttendanceStatus.fromRaw(it.attendanceStatus) == AttendanceStatus.DECLINED }
     }
     val myAttendee = remember(attendees, currentUserId) {
         attendees.firstOrNull { !it.guest && it.userId == currentUserId }
+    }
+
+    LaunchedEffect(openMvpDialogSignal, selectedConvocatoria, attendeesLoaded, eligibleMvpPlayers) {
+        if (openMvpDialogSignal && selectedConvocatoria != null && attendeesLoaded) {
+            val isOpen = !selectedConvocatoria.mvpVotingClosed &&
+                System.currentTimeMillis() >= selectedConvocatoria.matchDateEpochMs + PachangasFcRepository.MVP_VOTING_OPEN_DELAY_MS
+            val amEligible = eligibleMvpPlayers.any { it.userId == currentUserId }
+            if (isOpen && amEligible) {
+                showMvpVoteDialog = true
+            }
+            onConsumeOpenMvpSignal()
+        }
     }
 
     Box(
@@ -194,7 +223,7 @@ fun ConvocatoriasScreen(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                                 Text(
-                                    "Para recibir el aviso del partido de los lunes y confirmar desde la notificación.",
+                                    "Para recibir el aviso del partido de los lunes, votar al MVP y conocer al ganador.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                 )
@@ -235,6 +264,7 @@ fun ConvocatoriasScreen(
                 val isCompleted = convStatus == ConvocatoriaStatus.COMPLETED
                 val minRequired = selectedConvocatoria.minPlayers.toInt().coerceAtLeast(2)
                 val canGenerateTeams = confirmedAttendees.size >= minRequired && !isCompleted
+                val canForceCloseMvp = isAdmin || selectedConvocatoria.ownerId == currentUserId
 
                 item {
                     ConvocatoriaHeroCard(
@@ -254,6 +284,18 @@ fun ConvocatoriasScreen(
                                 onTriggerNotification(selectedConvocatoria)
                             }
                         }
+                    )
+                }
+
+                item {
+                    MvpMatchCard(
+                        convocatoria = selectedConvocatoria,
+                        attendees = attendees,
+                        currentUserId = currentUserId,
+                        canForceClose = canForceCloseMvp,
+                        isBusy = isBusy,
+                        onOpenVoteDialog = { showMvpVoteDialog = true },
+                        onForceCloseVoting = { onFinalizeMvp(selectedConvocatoria, attendees, true) }
                     )
                 }
 
@@ -419,6 +461,15 @@ fun ConvocatoriasScreen(
                     }
                 }
             }
+
+            // Ranking acumulado de MVPs de la temporada
+            item {
+                MvpSeasonRankingCard(
+                    ranking = mvpRanking,
+                    currentUserId = currentUserId,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)
+                )
+            }
         }
     }
 
@@ -438,6 +489,20 @@ fun ConvocatoriasScreen(
             onAdd = { name, primaryPos, secondaryPos, estimatedOverall ->
                 onAddSubstitute(selectedConvocatoria, name, primaryPos, secondaryPos, estimatedOverall)
                 showSubstituteDialog = false
+            }
+        )
+    }
+
+    if (showMvpVoteDialog && selectedConvocatoria != null) {
+        MvpVotingDialog(
+            convocatoria = selectedConvocatoria,
+            eligiblePlayers = eligibleMvpPlayers,
+            currentUserId = currentUserId,
+            isBusy = isBusy,
+            onDismiss = { showMvpVoteDialog = false },
+            onConfirmVote = { candidateUid ->
+                onVoteMvp(selectedConvocatoria, attendees, candidateUid)
+                showMvpVoteDialog = false
             }
         )
     }
