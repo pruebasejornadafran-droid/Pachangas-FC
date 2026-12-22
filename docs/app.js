@@ -1,0 +1,2829 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  onAuthStateChanged,
+  signOut as fbSignOut,
+  browserLocalPersistence,
+  setPersistence
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {
+  getFirestore,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  onSnapshot,
+  query,
+  where,
+  arrayUnion,
+  arrayRemove,
+  serverTimestamp,
+  runTransaction
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+import { firebaseConfig, isFirebaseConfigured } from "./firebase-config.js";
+import {
+  POSITIONS,
+  sanitizeStats,
+  calculateOverall,
+  generateRandomTeams
+} from "./team-generator.js";
+
+const CONSEJO_THRESHOLD = 85;
+const MVP_OPEN_DELAY_MS = 60 * 60 * 1000;
+const MVP_CLOSE_DELAY_MS = 2 * 60 * 60 * 1000;
+const MAX_AVATAR_BASE64 = 45000;
+const STAT_META = [
+  ["ritmo", "RIT", "Ritmo"],
+  ["tiro", "TIR", "Tiro"],
+  ["pase", "PAS", "Pase"],
+  ["regate", "REG", "Regate"],
+  ["defensa", "DEF", "Defensa"],
+  ["fisico", "FIS", "Físico"]
+];
+const POS_LABEL = {
+  POR: "Portero",
+  DEF: "Defensa",
+  MED: "Centrocampista",
+  DEL: "Delantero"
+};
+
+let app = null;
+let auth = null;
+let db = null;
+let toastTimer = null;
+let consejoAudio = null;
+let consejoAudioMuted = false;
+let consejoAudioCaseKey = null;
+
+const unsubs = {
+  profile: null,
+  admin: null,
+  players: null,
+  clubs: null,
+  convs: null,
+  attendees: null,
+  consejos: []
+};
+
+const state = {
+  booting: true,
+  configMissing: false,
+  user: null,
+  authError: "",
+  busy: false,
+
+  isAdmin: false,
+  allPlayers: [],
+  profileLoaded: false,
+  profile: null,
+  clubsLoaded: false,
+  clubs: [],
+  convsLoaded: false,
+  convocatorias: [],
+  selectedConvId: null,
+  attendeesLoaded: false,
+  attendees: [],
+  consejoCases: [],
+
+  tab: "partidos", // partidos | equipos | perfil
+  teamsView: "pitch", // pitch | list
+  balanceByRating: false,
+  dismissedCaseKeys: new Set(),
+  manualCaseKey: null,
+  iosBannerDismissed: localStorage.getItem("pfc_ios_tip_dismissed") === "1",
+
+  // Draft forms (so snapshots don't wipe user typing)
+  onboardDraft: null,
+  profileDraft: null,
+  profileDraftSourceSig: "",
+  modal: null // { type, ... }
+};
+
+const $app = document.getElementById("app");
+const $modalRoot = document.getElementById("modal-root");
+const $toast = document.getElementById("toast");
+
+// ---------- Utilities ----------
+
+function esc(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeImageSrc(avatarBase64, photoUrl) {
+  const b64 = String(avatarBase64 || "").trim();
+  if (b64 && /^[A-Za-z0-9+/=\s]+$/.test(b64) && b64.length <= MAX_AVATAR_BASE64 + 500) {
+    return `data:image/jpeg;base64,${b64.replace(/\s+/g, "")}`;
+  }
+  const url = String(photoUrl || "").trim();
+  if (/^https?:\/\//i.test(url)) {
+    return url;
+  }
+  return "";
+}
+
+function initials(name) {
+  const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+function randomHex(len) {
+  const arr = new Uint8Array(Math.ceil(len / 2));
+  if (window.crypto && window.crypto.getRandomValues) {
+    window.crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(arr).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, len);
+}
+
+function showToast(msg) {
+  if (!msg) return;
+  $toast.textContent = String(msg);
+  const hasNav = Boolean(state.user && state.profile && state.clubs.length > 0 && !getActiveConsejoCase());
+  $toast.classList.toggle("no-nav", !hasNav);
+  $toast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $toast.classList.add("hidden"), 3400);
+}
+
+function isIosSafariNotStandalone() {
+  const ua = navigator.userAgent || "";
+  const isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+  return isIos && !isStandalone && !state.iosBannerDismissed;
+}
+
+function formatMatchDate(epochMs) {
+  if (!epochMs) return "Fecha pendiente";
+  const d = new Date(Number(epochMs));
+  try {
+    const str = d.toLocaleDateString("es-ES", {
+      weekday: "long",
+      day: "numeric",
+      month: "short"
+    });
+    const time = d.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+    return `${str.charAt(0).toUpperCase() + str.slice(1)} · ${time}`;
+  } catch {
+    return d.toLocaleString("es-ES");
+  }
+}
+
+function nextMondayEpochMs(hour = 20, minute = 0) {
+  const now = new Date();
+  const d = new Date(now);
+  const day = d.getDay(); // 0 sun .. 1 mon
+  let add = (8 - day) % 7;
+  d.setDate(d.getDate() + add);
+  d.setHours(hour, minute, 0, 0);
+  if (d.getTime() <= now.getTime()) {
+    d.setDate(d.getDate() + 7);
+  }
+  return d.getTime();
+}
+
+function toDatetimeLocalValue(epochMs) {
+  const d = new Date(epochMs);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function ovrBadgeClass(ovr) {
+  if (ovr >= 85) return "ovr-gold";
+  if (ovr >= 70) return "ovr-green";
+  return "ovr-low";
+}
+
+function posBadgeHtml(code, wildcard = false) {
+  const c = String(code || "MED").toUpperCase();
+  const cls = ["POR", "DEF", "MED", "DEL"].includes(c) ? `pos-${c.toLowerCase()}` : "pos-med";
+  return `<span class="pos-badge ${cls}${wildcard ? " wildcard" : ""}">${esc(c)}${wildcard ? "*" : ""}</span>`;
+}
+
+function avatarHtml(name, avatarBase64, photoUrl, size = 42, variant = "") {
+  const src = safeImageSrc(avatarBase64, photoUrl);
+  const cls = `avatar${variant ? " " + variant : ""}`;
+  const style = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.36)}px;`;
+  if (src) {
+    return `<div class="${cls}" style="${style}"><img src="${esc(src)}" alt="${esc(name)}" loading="lazy" /></div>`;
+  }
+  return `<div class="${cls}" style="${style}">${esc(initials(name))}</div>`;
+}
+
+function extractStringMap(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof k === "string" && typeof v === "string" && k && v) out[k] = v;
+  }
+  return out;
+}
+
+function extractBoolMap(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof k === "string" && v === true) out[k] = true;
+  }
+  return out;
+}
+
+function normalizeConv(docSnap) {
+  const d = docSnap.data() || {};
+  return {
+    id: docSnap.id,
+    clubId: d.clubId || "",
+    ownerId: d.ownerId || "",
+    memberUids: Array.isArray(d.memberUids) ? d.memberUids : [],
+    title: d.title || "",
+    location: d.location || "",
+    matchDateEpochMs: Number(d.matchDateEpochMs) || 0,
+    minPlayers: Number(d.minPlayers) || 14,
+    status: d.status || "OPEN",
+    attendeeIds: Array.isArray(d.attendeeIds) ? d.attendeeIds : [],
+    teamA: Array.isArray(d.teamA) ? d.teamA : [],
+    teamB: Array.isArray(d.teamB) ? d.teamB : [],
+    mvpVotes: extractStringMap(d.mvpVotes),
+    mvpWinnerIds: Array.isArray(d.mvpWinnerIds) ? d.mvpWinnerIds : [],
+    mvpWinnerNames: Array.isArray(d.mvpWinnerNames) ? d.mvpWinnerNames : [],
+    mvpVotingClosed: d.mvpVotingClosed === true
+  };
+}
+
+function normalizeAttendee(docSnap) {
+  const d = docSnap.data() || {};
+  return {
+    id: docSnap.id,
+    convocatoriaId: d.convocatoriaId || "",
+    clubId: d.clubId || "",
+    userId: d.userId || "",
+    addedByUid: d.addedByUid || "",
+    memberUids: Array.isArray(d.memberUids) ? d.memberUids : [],
+    displayName: d.displayName || "Jugador",
+    preferredPositions: Array.isArray(d.preferredPositions) && d.preferredPositions.length ? d.preferredPositions : ["MED"],
+    stats: sanitizeStats(d.stats),
+    photoUrl: d.photoUrl || "",
+    avatarBase64: d.avatarBase64 || "",
+    guest: d.guest === true,
+    attendanceStatus: d.attendanceStatus || "CONFIRMED"
+  };
+}
+
+function getSelectedConv() {
+  return state.convocatorias.find((c) => c.id === state.selectedConvId) || state.convocatorias[0] || null;
+}
+
+function getEligibleMvpPlayers(attendees = state.attendees) {
+  return attendees.filter(
+    (a) => !a.guest && a.userId && String(a.attendanceStatus).toUpperCase() === "CONFIRMED"
+  );
+}
+
+function computeMvpRanking() {
+  const activeClubId = state.clubs[0]?.id || null;
+  const scoped = activeClubId ? state.convocatorias.filter((c) => c.clubId === activeClubId) : state.convocatorias;
+  const counts = {};
+  const names = {};
+  scoped
+    .filter((c) => c.mvpVotingClosed && c.mvpWinnerIds.length > 0)
+    .sort((a, b) => a.matchDateEpochMs - b.matchDateEpochMs)
+    .forEach((c) => {
+      c.mvpWinnerIds.forEach((uid, i) => {
+        if (!uid) return;
+        counts[uid] = (counts[uid] || 0) + 1;
+        if (c.mvpWinnerNames[i]) names[uid] = c.mvpWinnerNames[i];
+      });
+    });
+  return Object.entries(counts)
+    .map(([userId, mvpCount]) => ({ userId, displayName: names[userId] || "Jugador", mvpCount }))
+    .sort((a, b) => b.mvpCount - a.mvpCount || a.displayName.localeCompare(b.displayName, "es"));
+}
+
+function getActiveConsejoCase() {
+  if (!state.user || state.clubs.length === 0) return null;
+  const uid = state.user.uid;
+  if (state.manualCaseKey) {
+    return state.consejoCases.find((c) => `${c.clubId}_${c.id}` === state.manualCaseKey) || null;
+  }
+  return (
+    state.consejoCases.find((c) => {
+      const key = `${c.clubId}_${c.id}`;
+      return !state.dismissedCaseKeys.has(key) && !c.votesYes[uid] && !c.votesNo[uid];
+    }) || null
+  );
+}
+
+function stopConsejoAudio() {
+  if (consejoAudio) {
+    try {
+      consejoAudio.pause();
+      consejoAudio.currentTime = 0;
+    } catch {}
+    consejoAudio = null;
+  }
+  consejoAudioCaseKey = null;
+}
+
+function syncConsejoAudio(activeCase) {
+  if (!activeCase) {
+    stopConsejoAudio();
+    return;
+  }
+  const key = `${activeCase.clubId}_${activeCase.id}`;
+  if (consejoAudioCaseKey === key) {
+    if (consejoAudio) consejoAudio.muted = consejoAudioMuted;
+    return;
+  }
+  stopConsejoAudio();
+  consejoAudioCaseKey = key;
+  try {
+    const audio = new Audio("assets/cantos_gregorianos.mp3");
+    audio.loop = true;
+    audio.volume = 0.7;
+    audio.muted = consejoAudioMuted;
+    audio.addEventListener("error", () => {
+      if (consejoAudio === audio) consejoAudio = null;
+    });
+    consejoAudio = audio;
+    audio.play().catch(() => {
+      // iOS Safari may block autoplay until user taps a button
+    });
+  } catch {}
+}
+
+async function compressImageToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("No se pudo leer la imagen."));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("Formato de imagen no válido."));
+      img.onload = () => {
+        const size = 220;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+
+        let quality = 0.78;
+        let base64 = "";
+        while (quality >= 0.3) {
+          const dataUrl = canvas.toDataURL("image/jpeg", quality);
+          base64 = dataUrl.split(",")[1] || "";
+          if (base64.length <= MAX_AVATAR_BASE64) break;
+          quality -= 0.1;
+        }
+        if (base64.length > MAX_AVATAR_BASE64) {
+          reject(new Error("La imagen sigue siendo demasiado grande. Prueba con otra."));
+        } else {
+          resolve(base64);
+        }
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+// ---------- Firestore Subscriptions ----------
+
+function clearSubs() {
+  ["profile", "admin", "players", "clubs", "convs", "attendees"].forEach((k) => {
+    if (typeof unsubs[k] === "function") {
+      try { unsubs[k](); } catch {}
+    }
+    unsubs[k] = null;
+  });
+  unsubs.consejos.forEach((fn) => {
+    try { fn(); } catch {}
+  });
+  unsubs.consejos = [];
+}
+
+function subscribeAttendees(convId) {
+  if (typeof unsubs.attendees === "function") {
+    try { unsubs.attendees(); } catch {}
+    unsubs.attendees = null;
+  }
+  state.attendeesLoaded = false;
+  state.attendees = [];
+  if (!state.user || !convId) {
+    render();
+    return;
+  }
+  const uid = state.user.uid;
+  const q = query(
+    collection(db, "convocatorias", convId, "attendees"),
+    where("memberUids", "array-contains", uid)
+  );
+  unsubs.attendees = onSnapshot(
+    q,
+    (snap) => {
+      state.attendees = snap.docs
+        .map(normalizeAttendee)
+        .sort((a, b) => Number(a.guest) - Number(b.guest) || a.displayName.localeCompare(b.displayName, "es"));
+      state.attendeesLoaded = true;
+      maybeAutoCloseMvp();
+      render();
+    },
+    (err) => {
+      console.warn("Error attendees:", err);
+      state.attendeesLoaded = true;
+      render();
+    }
+  );
+}
+
+function subscribeConsejos() {
+  unsubs.consejos.forEach((fn) => {
+    try { fn(); } catch {}
+  });
+  unsubs.consejos = [];
+  if (!state.user || state.clubs.length === 0) {
+    state.consejoCases = [];
+    return;
+  }
+  const perClub = new Map();
+  const recompute = () => {
+    const merged = [];
+    for (const arr of perClub.values()) merged.push(...arr);
+    merged.sort((a, b) => b.createdMs - a.createdMs);
+    state.consejoCases = merged;
+    render();
+  };
+  state.clubs.forEach((club) => {
+    const q = query(
+      collection(db, "clubs", club.id, "consejo_del_bar"),
+      where("status", "==", "ACTIVE")
+    );
+    const fn = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((ds) => {
+          const d = ds.data() || {};
+          return {
+            id: ds.id,
+            clubId: d.clubId || club.id,
+            offenderName: d.offenderName || "Jugador",
+            offenderPhotoUrl: d.offenderPhotoUrl || "",
+            offenderAvatarBase64: d.offenderAvatarBase64 || "",
+            stats: sanitizeStats(d.stats),
+            overall: Number(d.overall) || calculateOverall(d.stats),
+            votesYes: extractBoolMap(d.votesYes),
+            votesNo: extractBoolMap(d.votesNo),
+            status: d.status || "ACTIVE",
+            createdMs: d.createdAt?.toMillis ? d.createdAt.toMillis() : 0
+          };
+        });
+        perClub.set(club.id, list);
+        recompute();
+      },
+      (err) => {
+        console.warn("Consejo del BAR listener error:", err);
+      }
+    );
+    unsubs.consejos.push(fn);
+  });
+}
+
+function subscribeUserData(user) {
+  clearSubs();
+  const uid = user.uid;
+
+  unsubs.admin = onSnapshot(
+    doc(db, "admins", uid),
+    (snap) => {
+      const next = snap.exists();
+      if (state.isAdmin !== next) {
+        state.isAdmin = next;
+        if (next && !unsubs.players) {
+          unsubs.players = onSnapshot(
+            collection(db, "players"),
+            (psnap) => {
+              state.allPlayers = psnap.docs
+                .map((ds) => ({ id: ds.id, ...(ds.data() || {}), stats: sanitizeStats(ds.data()?.stats) }))
+                .sort((a, b) => (a.displayName || "").localeCompare(b.displayName || "", "es"));
+              render();
+            },
+            (err) => console.warn("players list error:", err)
+          );
+        }
+        render();
+      }
+    },
+    () => {
+      state.isAdmin = false;
+    }
+  );
+
+  unsubs.profile = onSnapshot(
+    doc(db, "players", uid),
+    (snap) => {
+      if (snap.exists()) {
+        const d = snap.data() || {};
+        state.profile = {
+          id: snap.id,
+          userId: d.userId || uid,
+          displayName: d.displayName || "",
+          preferredPositions: Array.isArray(d.preferredPositions) && d.preferredPositions.length ? d.preferredPositions : ["MED"],
+          stats: sanitizeStats(d.stats),
+          statsLocked: d.statsLocked === true,
+          photoUrl: d.photoUrl || "",
+          avatarBase64: d.avatarBase64 || "",
+          clubId: d.clubId || null,
+          notificationsEnabled: d.notificationsEnabled !== false
+        };
+        const sig = JSON.stringify([
+          state.profile.displayName,
+          state.profile.preferredPositions,
+          state.profile.stats,
+          state.profile.statsLocked,
+          state.profile.photoUrl,
+          state.profile.avatarBase64.length,
+          state.profile.notificationsEnabled
+        ]);
+        if (!state.profileDraft || state.profileDraftSourceSig !== sig) {
+          state.profileDraftSourceSig = sig;
+          state.profileDraft = {
+            displayName: state.profile.displayName,
+            primaryPos: state.profile.preferredPositions[0] || "MED",
+            secondaryPos: state.profile.preferredPositions[1] || "",
+            stats: { ...state.profile.stats },
+            photoUrl: state.profile.photoUrl,
+            avatarBase64: state.profile.avatarBase64,
+            notificationsEnabled: state.profile.notificationsEnabled
+          };
+        }
+      } else {
+        state.profile = null;
+        if (!state.onboardDraft) {
+          state.onboardDraft = {
+            displayName: (user.displayName || "").slice(0, 40),
+            primaryPos: "MED",
+            secondaryPos: "",
+            stats: sanitizeStats({}),
+            photoUrl: (user.photoURL || "").slice(0, 500),
+            avatarBase64: "",
+            notificationsEnabled: true
+          };
+        }
+      }
+      state.profileLoaded = true;
+      render();
+    },
+    (err) => {
+      console.error("profile error:", err);
+      state.profileLoaded = true;
+      showToast("Error cargando tu perfil: " + (err.message || err.code));
+      render();
+    }
+  );
+
+  const clubsQ = query(collection(db, "clubs"), where("memberUids", "array-contains", uid));
+  unsubs.clubs = onSnapshot(
+    clubsQ,
+    (snap) => {
+      state.clubs = snap.docs.map((ds) => ({
+        id: ds.id,
+        ...(ds.data() || {}),
+        memberUids: Array.isArray(ds.data()?.memberUids) ? ds.data().memberUids : []
+      }));
+      state.clubsLoaded = true;
+      subscribeConsejos();
+      render();
+    },
+    (err) => {
+      console.error("clubs error:", err);
+      state.clubsLoaded = true;
+      render();
+    }
+  );
+
+  const convsQ = query(collection(db, "convocatorias"), where("memberUids", "array-contains", uid));
+  unsubs.convs = onSnapshot(
+    convsQ,
+    (snap) => {
+      state.convocatorias = snap.docs
+        .map(normalizeConv)
+        .sort((a, b) => b.matchDateEpochMs - a.matchDateEpochMs);
+      state.convsLoaded = true;
+
+      const stillExists = state.selectedConvId && state.convocatorias.some((c) => c.id === state.selectedConvId);
+      if (!stillExists) {
+        const active = state.convocatorias.find((c) => c.status !== "COMPLETED");
+        const nextId = (active || state.convocatorias[0])?.id || null;
+        if (nextId !== state.selectedConvId) {
+          state.selectedConvId = nextId;
+          subscribeAttendees(nextId);
+        }
+      }
+      maybeAutoCloseMvp();
+      render();
+    },
+    (err) => {
+      console.error("convocatorias error:", err);
+      state.convsLoaded = true;
+      render();
+    }
+  );
+}
+
+// ---------- Actions ----------
+
+async function runAction(fn, successMsg) {
+  if (state.busy) return;
+  state.busy = true;
+  render();
+  try {
+    const res = await fn();
+    if (successMsg) {
+      showToast(typeof successMsg === "function" ? successMsg(res) : successMsg);
+    }
+    return res;
+  } catch (err) {
+    console.error(err);
+    showToast(err?.message || "Ha ocurrido un error al guardar en Firebase.");
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function handleGoogleLogin() {
+  state.authError = "";
+  state.busy = true;
+  render();
+  try {
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
+    await signInWithPopup(auth, provider);
+  } catch (err) {
+    const code = err?.code || "";
+    if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") {
+      try {
+        const provider = new GoogleAuthProvider();
+        await signInWithRedirect(auth, provider);
+        return;
+      } catch (e2) {
+        state.authError = e2?.message || "No se pudo abrir el inicio de sesión de Google.";
+      }
+    } else if (code === "auth/unauthorized-domain") {
+      state.authError = `El dominio "${window.location.hostname}" no está autorizado en Firebase. Añádelo en Authentication -> Configuración -> Dominios autorizados.`;
+    } else if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") {
+      state.authError = err?.message || "Error al iniciar sesión con Google.";
+    }
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function handleSignOut() {
+  stopConsejoAudio();
+  clearSubs();
+  try {
+    await fbSignOut(auth);
+  } catch (err) {
+    showToast("Error cerrando sesión: " + (err?.message || ""));
+  }
+}
+
+async function savePlayerProfile(draft) {
+  const uid = state.user.uid;
+  const cleanName = String(draft.displayName || "").trim();
+  if (cleanName.length < 2 || cleanName.length > 40) {
+    throw new Error("El nombre debe tener entre 2 y 40 caracteres.");
+  }
+  const positions = [draft.primaryPos];
+  if (draft.secondaryPos && draft.secondaryPos !== draft.primaryPos) positions.push(draft.secondaryPos);
+  const cleanStats = sanitizeStats(draft.stats);
+  const cleanPhotoUrl = String(draft.photoUrl || "").trim().slice(0, 500);
+  const cleanAvatarBase64 = String(draft.avatarBase64 || "").trim();
+  if (cleanAvatarBase64.length > MAX_AVATAR_BASE64) {
+    throw new Error("La imagen de perfil es demasiado grande.");
+  }
+
+  const ref = doc(db, "players", uid);
+  const existing = await getDoc(ref);
+  let statsWereApplied = false;
+  let statsChanged = true;
+
+  if (existing.exists()) {
+    const data = existing.data() || {};
+    const isLocked = data.statsLocked === true;
+    const prevStats = data.stats || null;
+    statsChanged =
+      !prevStats ||
+      STAT_META.some(([k]) => Math.round(Number(prevStats[k])) !== cleanStats[k]);
+
+    const updates = {
+      displayName: cleanName,
+      preferredPositions: positions,
+      photoUrl: cleanPhotoUrl,
+      avatarBase64: cleanAvatarBase64,
+      notificationsEnabled: Boolean(draft.notificationsEnabled),
+      updatedAt: serverTimestamp()
+    };
+    if (!isLocked || state.isAdmin) {
+      updates.stats = cleanStats;
+      statsWereApplied = true;
+    }
+    await updateDoc(ref, updates);
+  } else {
+    await setDoc(ref, {
+      userId: uid,
+      displayName: cleanName,
+      preferredPositions: positions,
+      stats: cleanStats,
+      photoUrl: cleanPhotoUrl,
+      avatarBase64: cleanAvatarBase64,
+      notificationsEnabled: Boolean(draft.notificationsEnabled),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+    statsWereApplied = true;
+  }
+
+  const overall = calculateOverall(cleanStats);
+  if (statsWereApplied && overall >= CONSEJO_THRESHOLD) {
+    await summonConsejoDelBarIfNeeded(
+      uid,
+      existing.exists() ? existing.data()?.clubId : null,
+      cleanName,
+      cleanPhotoUrl,
+      cleanAvatarBase64,
+      cleanStats,
+      overall,
+      statsChanged
+    );
+  }
+}
+
+async function summonConsejoDelBarIfNeeded(uid, fallbackClubId, offenderName, photoUrl, avatarBase64, stats, overall, resetVotes) {
+  try {
+    const clubQ = query(collection(db, "clubs"), where("memberUids", "array-contains", uid));
+    const clubSnap = await getDocs(clubQ);
+    let clubIds = clubSnap.docs.map((d) => d.id);
+    if (clubIds.length === 0 && fallbackClubId) clubIds = [fallbackClubId];
+
+    for (const clubId of clubIds) {
+      const caseRef = doc(db, "clubs", clubId, "consejo_del_bar", uid);
+      const existing = await getDoc(caseRef);
+      const alreadyActive = existing.exists() && existing.data()?.status === "ACTIVE";
+      if (alreadyActive && !resetVotes) {
+        await updateDoc(caseRef, {
+          offenderName,
+          offenderPhotoUrl: photoUrl,
+          offenderAvatarBase64: avatarBase64
+        });
+      } else {
+        await setDoc(caseRef, {
+          clubId,
+          offenderName,
+          offenderPhotoUrl: photoUrl,
+          offenderAvatarBase64: avatarBase64,
+          stats,
+          overall: Math.round(overall),
+          votesYes: {},
+          votesNo: {},
+          status: "ACTIVE",
+          createdAt: serverTimestamp()
+        });
+      }
+    }
+  } catch (err) {
+    console.warn("No se pudo convocar al Consejo del BAR:", err);
+  }
+}
+
+async function voteConsejo(clubId, offenderId, voteYes) {
+  const uid = state.user.uid;
+  const caseRef = doc(db, "clubs", clubId, "consejo_del_bar", offenderId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(caseRef);
+    if (!snap.exists()) throw new Error("Este caso ya no existe.");
+    const data = snap.data() || {};
+    const yes = extractBoolMap(data.votesYes);
+    const no = extractBoolMap(data.votesNo);
+    if (voteYes) {
+      yes[uid] = true;
+      delete no[uid];
+    } else {
+      no[uid] = true;
+      delete yes[uid];
+    }
+    tx.update(caseRef, { votesYes: yes, votesNo: no });
+  });
+}
+
+async function closeConsejo(clubId, offenderId) {
+  const caseRef = doc(db, "clubs", clubId, "consejo_del_bar", offenderId);
+  await updateDoc(caseRef, { status: "COMPLETED" });
+  if (state.manualCaseKey === `${clubId}_${offenderId}`) state.manualCaseKey = null;
+}
+
+async function createClub(rawName) {
+  const uid = state.user.uid;
+  const cleanName = String(rawName || "").trim();
+  if (cleanName.length < 2 || cleanName.length > 50) {
+    throw new Error("El nombre de la peña debe tener entre 2 y 50 caracteres.");
+  }
+  const code = `LUNES-${randomHex(4).toUpperCase()}`;
+  await setDoc(doc(db, "clubs", code), {
+    name: cleanName,
+    ownerId: uid,
+    inviteCode: code,
+    memberUids: [uid],
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  const pRef = doc(db, "players", uid);
+  if ((await getDoc(pRef)).exists()) {
+    await updateDoc(pRef, { clubId: code, updatedAt: serverTimestamp() });
+  }
+  return code;
+}
+
+async function joinClubByCode(rawCode) {
+  const uid = state.user.uid;
+  const code = String(rawCode || "").trim().toUpperCase();
+  if (code.length < 4 || code.length > 20 || !/^[A-Z0-9-]+$/.test(code)) {
+    throw new Error("Introduce un código válido (ej. LUNES-A1B2).");
+  }
+  const clubRef = doc(db, "clubs", code);
+  const snap = await getDoc(clubRef);
+  if (!snap.exists()) {
+    throw new Error(`No existe ninguna peña con el código ${code}.`);
+  }
+  const club = snap.data() || {};
+  const members = Array.isArray(club.memberUids) ? club.memberUids : [];
+  if (!members.includes(uid)) {
+    await updateDoc(clubRef, {
+      memberUids: [...members, uid],
+      updatedAt: serverTimestamp()
+    });
+  }
+  const pRef = doc(db, "players", uid);
+  if ((await getDoc(pRef)).exists()) {
+    await updateDoc(pRef, { clubId: code, updatedAt: serverTimestamp() });
+  }
+  if (club.latestConvocatoriaId) {
+    try {
+      await syncMemberToConvocatoria(club.latestConvocatoriaId, uid);
+    } catch (e) {
+      console.warn("syncMemberToConvocatoria:", e);
+    }
+  }
+  return club.name || code;
+}
+
+async function syncMemberToConvocatoria(convId, uid) {
+  const convRef = doc(db, "convocatorias", convId);
+  const snap = await getDoc(convRef);
+  if (!snap.exists()) return;
+  const conv = snap.data() || {};
+  const members = Array.isArray(conv.memberUids) ? conv.memberUids : [];
+  if (!members.includes(uid)) {
+    await updateDoc(convRef, {
+      memberUids: [...members, uid],
+      updatedAt: serverTimestamp()
+    });
+  }
+  const attIds = Array.isArray(conv.attendeeIds) ? conv.attendeeIds : [];
+  for (const attId of attIds) {
+    const attRef = doc(db, "convocatorias", convId, "attendees", attId);
+    const asnap = await getDoc(attRef);
+    if (!asnap.exists()) continue;
+    const amembers = Array.isArray(asnap.data()?.memberUids) ? asnap.data().memberUids : [];
+    if (!amembers.includes(uid)) {
+      await updateDoc(attRef, {
+        memberUids: [...amembers, uid],
+        updatedAt: serverTimestamp()
+      });
+    }
+  }
+}
+
+async function createConvocatoria(club, title, location, matchDateEpochMs, minPlayers) {
+  const uid = state.user.uid;
+  const cleanTitle = String(title || "").trim();
+  const cleanLocation = String(location || "").trim();
+  const minP = Math.round(Number(minPlayers));
+  const dateMs = Math.round(Number(matchDateEpochMs));
+  if (cleanTitle.length < 3 || cleanTitle.length > 80) throw new Error("El título debe tener entre 3 y 80 caracteres.");
+  if (cleanLocation.length > 80) throw new Error("El campo no puede superar los 80 caracteres.");
+  if (!Number.isFinite(dateMs) || dateMs <= 0) throw new Error("Selecciona una fecha válida.");
+  if (minP < 2 || minP > 30) throw new Error("El mínimo de jugadores debe estar entre 2 y 30.");
+
+  const members = Array.from(new Set([...(club.memberUids || []), uid]));
+  const convRef = doc(collection(db, "convocatorias"));
+  await setDoc(convRef, {
+    clubId: club.id,
+    ownerId: uid,
+    memberUids: members,
+    title: cleanTitle,
+    location: cleanLocation,
+    matchDateEpochMs: dateMs,
+    minPlayers: minP,
+    status: "OPEN",
+    attendeeIds: [],
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  await updateDoc(doc(db, "clubs", club.id), {
+    latestConvocatoriaId: convRef.id,
+    updatedAt: serverTimestamp()
+  });
+  state.selectedConvId = convRef.id;
+  subscribeAttendees(convRef.id);
+}
+
+async function setMyAttendance(conv, confirming) {
+  const uid = state.user.uid;
+  const profile = state.profile;
+  if (!profile) throw new Error("Primero completa tu perfil.");
+  const convRef = doc(db, "convocatorias", conv.id);
+  const attRef = doc(db, "convocatorias", conv.id, "attendees", uid);
+  const status = confirming ? "CONFIRMED" : "DECLINED";
+  const positions = profile.preferredPositions.slice(0, 2);
+  if (positions.length === 0) positions.push("MED");
+  const stats = sanitizeStats(profile.stats);
+  const existing = await getDoc(attRef);
+
+  if (existing.exists()) {
+    await updateDoc(attRef, {
+      displayName: profile.displayName,
+      preferredPositions: positions,
+      stats,
+      photoUrl: String(profile.photoUrl || "").slice(0, 500),
+      avatarBase64: String(profile.avatarBase64 || "").slice(0, MAX_AVATAR_BASE64),
+      attendanceStatus: status,
+      updatedAt: serverTimestamp()
+    });
+  } else {
+    const members = Array.from(new Set([...(conv.memberUids || []), uid]));
+    await setDoc(attRef, {
+      convocatoriaId: conv.id,
+      clubId: conv.clubId,
+      userId: uid,
+      addedByUid: uid,
+      memberUids: members,
+      displayName: profile.displayName,
+      preferredPositions: positions,
+      stats,
+      photoUrl: String(profile.photoUrl || "").slice(0, 500),
+      avatarBase64: String(profile.avatarBase64 || "").slice(0, MAX_AVATAR_BASE64),
+      guest: false,
+      attendanceStatus: status,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+    await updateDoc(convRef, {
+      attendeeIds: arrayUnion(uid),
+      updatedAt: serverTimestamp()
+    });
+  }
+}
+
+async function addSubstitute(conv, name, primaryPos, secondaryPos, overall) {
+  const uid = state.user.uid;
+  const cleanName = String(name || "").trim();
+  if (cleanName.length < 2 || cleanName.length > 40) throw new Error("El nombre debe tener entre 2 y 40 caracteres.");
+  const positions = [primaryPos];
+  if (secondaryPos && secondaryPos !== primaryPos) positions.push(secondaryPos);
+  const v = Math.min(99, Math.max(1, Math.round(Number(overall) || 60)));
+  const stats = { ritmo: v, tiro: v, pase: v, regate: v, defensa: v, fisico: v };
+
+  const guestId = `guest_${randomHex(10)}`;
+  const convRef = doc(db, "convocatorias", conv.id);
+  const attRef = doc(db, "convocatorias", conv.id, "attendees", guestId);
+  const members = Array.from(new Set([...(conv.memberUids || []), uid]));
+
+  await setDoc(attRef, {
+    convocatoriaId: conv.id,
+    clubId: conv.clubId,
+    userId: "",
+    addedByUid: uid,
+    memberUids: members,
+    displayName: cleanName,
+    preferredPositions: positions,
+    stats,
+    photoUrl: "",
+    avatarBase64: "",
+    guest: true,
+    attendanceStatus: "CONFIRMED",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+  await updateDoc(convRef, {
+    attendeeIds: arrayUnion(guestId),
+    updatedAt: serverTimestamp()
+  });
+}
+
+async function updateGuestAttendee(convId, attId, name, primaryPos, secondaryPos, overall) {
+  const cleanName = String(name || "").trim();
+  if (cleanName.length < 2 || cleanName.length > 40) throw new Error("El nombre debe tener entre 2 y 40 caracteres.");
+  const positions = [primaryPos];
+  if (secondaryPos && secondaryPos !== primaryPos) positions.push(secondaryPos);
+  const v = Math.min(99, Math.max(1, Math.round(Number(overall) || 60)));
+  const stats = { ritmo: v, tiro: v, pase: v, regate: v, defensa: v, fisico: v };
+  await updateDoc(doc(db, "convocatorias", convId, "attendees", attId), {
+    displayName: cleanName,
+    preferredPositions: positions,
+    stats,
+    updatedAt: serverTimestamp()
+  });
+}
+
+async function removeAttendee(convId, attId) {
+  await deleteDoc(doc(db, "convocatorias", convId, "attendees", attId));
+  await updateDoc(doc(db, "convocatorias", convId), {
+    attendeeIds: arrayRemove(attId),
+    updatedAt: serverTimestamp()
+  });
+}
+
+async function handleGenerateTeams(conv) {
+  const minReq = Math.max(2, Number(conv.minPlayers) || 14);
+  const teams = generateRandomTeams(state.attendees, minReq, state.balanceByRating);
+  await updateDoc(doc(db, "convocatorias", conv.id), {
+    teamA: teams.teamA,
+    teamB: teams.teamB,
+    status: "TEAMS_READY",
+    updatedAt: serverTimestamp()
+  });
+  state.tab = "equipos";
+}
+
+async function markCompleted(convId) {
+  await updateDoc(doc(db, "convocatorias", convId), {
+    status: "COMPLETED",
+    updatedAt: serverTimestamp()
+  });
+}
+
+function buildNameLookup(conv, eligible) {
+  const map = {};
+  [...(conv.teamA || []), ...(conv.teamB || [])].forEach((s) => {
+    if (!s.guest && s.playerId && s.displayName) map[s.playerId] = s.displayName;
+  });
+  eligible.forEach((a) => {
+    if (a.userId && a.displayName) map[a.userId] = a.displayName;
+  });
+  return map;
+}
+
+function computeWinners(votes, nameLookup) {
+  const entries = Object.values(votes);
+  if (entries.length === 0) return { winnerIds: [], winnerNames: [] };
+  const counts = {};
+  entries.forEach((id) => {
+    counts[id] = (counts[id] || 0) + 1;
+  });
+  const maxV = Math.max(...Object.values(counts));
+  const winnerIds = Object.keys(counts)
+    .filter((id) => counts[id] === maxV)
+    .sort((a, b) => (nameLookup[a] || a).localeCompare(nameLookup[b] || b, "es"));
+  const winnerNames = winnerIds.map((id) => nameLookup[id] || "Jugador");
+  return { winnerIds, winnerNames };
+}
+
+async function voteMvp(conv, candidateUid) {
+  const uid = state.user.uid;
+  const nowMs = Date.now();
+  if (nowMs < conv.matchDateEpochMs + MVP_OPEN_DELAY_MS) {
+    throw new Error("La votación del MVP se abre 1 hora después de la hora del partido.");
+  }
+  const eligible = getEligibleMvpPlayers();
+  const eligibleIds = new Set(eligible.map((a) => a.userId));
+  if (!eligibleIds.has(uid)) throw new Error("Solo los jugadores confirmados con cuenta pueden votar.");
+  if (!eligibleIds.has(candidateUid)) throw new Error("El jugador elegido no está entre los confirmados.");
+  if (eligibleIds.size > 1 && candidateUid === uid) throw new Error("No puedes votarte a ti mismo.");
+
+  const lookup = buildNameLookup(conv, eligible);
+  const convRef = doc(db, "convocatorias", conv.id);
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(convRef);
+    const data = snap.data() || {};
+    if (data.mvpVotingClosed === true) throw new Error("La votación del MVP ya está cerrada.");
+    const votes = { ...extractStringMap(data.mvpVotes), [uid]: candidateUid };
+    const allVoted = eligibleIds.size > 0 && Array.from(eligibleIds).every((id) => Boolean(votes[id]));
+    const deadline = nowMs >= conv.matchDateEpochMs + MVP_CLOSE_DELAY_MS;
+    const shouldClose = allVoted || deadline;
+    const updates = { mvpVotes: votes, updatedAt: serverTimestamp() };
+    if (shouldClose) {
+      const { winnerIds, winnerNames } = computeWinners(votes, lookup);
+      updates.mvpWinnerIds = winnerIds;
+      updates.mvpWinnerNames = winnerNames;
+      updates.mvpVotingClosed = true;
+    }
+    tx.update(convRef, updates);
+    return shouldClose;
+  });
+}
+
+let autoClosingConvId = null;
+async function finalizeMvpVoting(conv, forceClose = false) {
+  if (!conv || conv.mvpVotingClosed) return false;
+  const eligible = getEligibleMvpPlayers();
+  const eligibleIds = new Set(eligible.map((a) => a.userId));
+  const deadline = Date.now() >= conv.matchDateEpochMs + MVP_CLOSE_DELAY_MS;
+  const lookup = buildNameLookup(conv, eligible);
+  const convRef = doc(db, "convocatorias", conv.id);
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(convRef);
+    const data = snap.data() || {};
+    if (data.mvpVotingClosed === true) return false;
+    const votes = extractStringMap(data.mvpVotes);
+    const allVoted = eligibleIds.size > 0 && Array.from(eligibleIds).every((id) => Boolean(votes[id]));
+    if (!forceClose && !allVoted && !deadline) return false;
+    const { winnerIds, winnerNames } = computeWinners(votes, lookup);
+    tx.update(convRef, {
+      mvpWinnerIds: winnerIds,
+      mvpWinnerNames: winnerNames,
+      mvpVotingClosed: true,
+      updatedAt: serverTimestamp()
+    });
+    return true;
+  });
+}
+
+function maybeAutoCloseMvp() {
+  const conv = getSelectedConv();
+  if (!conv || !state.attendeesLoaded || conv.mvpVotingClosed || !conv.matchDateEpochMs) return;
+  if (autoClosingConvId === conv.id) return;
+  const eligible = getEligibleMvpPlayers();
+  const eligibleIds = eligible.map((a) => a.userId);
+  const allVoted = eligibleIds.length > 0 && eligibleIds.every((id) => Boolean(conv.mvpVotes[id]));
+  const deadline = Date.now() >= conv.matchDateEpochMs + MVP_CLOSE_DELAY_MS;
+  if (allVoted || deadline) {
+    autoClosingConvId = conv.id;
+    finalizeMvpVoting(conv, false)
+      .catch((e) => console.warn("autoCloseMvp:", e))
+      .finally(() => {
+        if (autoClosingConvId === conv.id) autoClosingConvId = null;
+      });
+  }
+}
+
+async function adminUpdatePlayer(targetUid, draft) {
+  const cleanName = String(draft.displayName || "").trim();
+  if (cleanName.length < 2 || cleanName.length > 40) throw new Error("El nombre debe tener entre 2 y 40 caracteres.");
+  const positions = [draft.primaryPos];
+  if (draft.secondaryPos && draft.secondaryPos !== draft.primaryPos) positions.push(draft.secondaryPos);
+  const stats = sanitizeStats(draft.stats);
+
+  const playerUpdates = {
+    displayName: cleanName,
+    preferredPositions: positions,
+    stats,
+    statsLocked: Boolean(draft.statsLocked),
+    updatedAt: serverTimestamp()
+  };
+  if (draft.clearPhoto) {
+    playerUpdates.photoUrl = "";
+    playerUpdates.avatarBase64 = "";
+  }
+  await updateDoc(doc(db, "players", targetUid), playerUpdates);
+
+  let synced = 0;
+  try {
+    const q = query(collection(db, "convocatorias"), where("attendeeIds", "array-contains", targetUid));
+    const snap = await getDocs(q);
+    for (const cdoc of snap.docs) {
+      if (cdoc.data()?.status === "COMPLETED") continue;
+      const attRef = doc(db, "convocatorias", cdoc.id, "attendees", targetUid);
+      const asnap = await getDoc(attRef);
+      if (asnap.exists()) {
+        const au = { displayName: cleanName, preferredPositions: positions, stats, updatedAt: serverTimestamp() };
+        if (draft.clearPhoto) {
+          au.photoUrl = "";
+          au.avatarBase64 = "";
+        }
+        await updateDoc(attRef, au);
+        synced++;
+      }
+    }
+  } catch (e) {
+    console.warn("sync active convs:", e);
+  }
+  return synced;
+}
+
+// ---------- Rendering ----------
+
+function renderPosSelectorHtml(prefix, primary, secondary) {
+  return `
+    <div class="col">
+      <span class="title-sm">Posición principal</span>
+      <div class="chips-row">
+        ${POSITIONS.map(
+          (p) => `<button type="button" class="chip${primary === p ? " active" : ""}" data-action="${prefix}-primary" data-pos="${p}">${p} · ${POS_LABEL[p]}</button>`
+        ).join("")}
+      </div>
+    </div>
+    <div class="col">
+      <span class="title-sm">Posición secundaria (opcional)</span>
+      <div class="chips-row">
+        <button type="button" class="chip${!secondary ? " active" : ""}" data-action="${prefix}-secondary" data-pos="">Ninguna</button>
+        ${POSITIONS.filter((p) => p !== primary)
+          .map(
+            (p) => `<button type="button" class="chip${secondary === p ? " active" : ""}" data-action="${prefix}-secondary" data-pos="${p}">${p}</button>`
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderStatSlidersHtml(prefix, stats, disabled = false) {
+  const s = sanitizeStats(stats);
+  const ovr = calculateOverall(s);
+  return `
+    <div class="row-between">
+      <span class="title-sm">Estadísticas</span>
+      <span class="row" style="gap:6px;">
+        <span class="text-xs">Media</span>
+        <span class="ovr-badge ${ovrBadgeClass(ovr)}" id="${prefix}-ovr">${ovr}</span>
+      </span>
+    </div>
+    ${STAT_META.map(
+      ([key, short, label]) => `
+      <div class="stat-row">
+        <div class="row-between">
+          <span class="text-xs" style="font-weight:700;">${short} · ${label}</span>
+          <span class="title-sm" id="${prefix}-val-${key}">${s[key]}</span>
+        </div>
+        <input type="range" min="1" max="99" value="${s[key]}" data-stat-prefix="${prefix}" data-stat-key="${key}" ${disabled ? "disabled" : ""} />
+      </div>
+    `
+    ).join("")}
+  `;
+}
+
+function renderConfigMissingScreen() {
+  return `
+    <div class="screen" style="justify-content:center;">
+      <div class="container">
+        <div class="setup-card">
+          <div class="row">
+            <img src="icons/icon-192.png" alt="Pachangas FC" style="width:52px;height:52px;border-radius:14px;" />
+            <div>
+              <h1 class="title-lg">Falta conectar Firebase Web</h1>
+              <p class="text-muted">Un solo paso antes de pasar el enlace a los de iPhone</p>
+            </div>
+          </div>
+          <div class="divider"></div>
+          <p class="text-muted">Abre <code>docs/firebase-config.js</code> en tu repositorio de GitHub y sustituye:</p>
+          <ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:13.5px;">
+            <li><code>TU_API_KEY</code></li>
+            <li><code>TU_MESSAGING_SENDER_ID</code></li>
+            <li><code>TU_APP_ID</code></li>
+          </ul>
+          <p class="text-muted">Los obtienes en <strong>Firebase Console → Configuración del proyecto → Tus apps → icono &lt;/&gt; (Web)</strong>.</p>
+          <p class="text-muted">Después añade <code>${esc(window.location.hostname || "tuusuario.github.io")}</code> en <strong>Authentication → Configuración → Dominios autorizados</strong>.</p>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderAuthScreen() {
+  return `
+    <div class="auth-screen">
+      <div class="auth-hero-bg"></div>
+      <div class="auth-hero-overlay"></div>
+      <div class="auth-card">
+        <img src="icons/icon-192.png" alt="Pachangas FC" class="auth-logo" />
+        <div>
+          <h1 class="auth-title">Pachangas FC</h1>
+          <p class="auth-subtitle">Convocatorias, equipos equilibrados, Consejo del BAR y ranking de MVPs desde iPhone o Android.</p>
+        </div>
+        ${state.authError ? `<div class="auth-error">${esc(state.authError)}</div>` : ""}
+        <button class="btn-google" data-action="login-google" ${state.busy ? "disabled" : ""}>
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/>
+            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
+            <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
+            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
+          </svg>
+          ${state.busy ? "Conectando..." : "Entrar con Google"}
+        </button>
+        <p class="auth-note">Usa tu misma cuenta de Google que en la app Android para compartir partidos, peña y estadísticas.</p>
+      </div>
+    </div>
+  `;
+}
+
+function renderOnboardingProfileScreen() {
+  const d = state.onboardDraft || {
+    displayName: "",
+    primaryPos: "MED",
+    secondaryPos: "",
+    stats: sanitizeStats({}),
+    photoUrl: "",
+    avatarBase64: "",
+    notificationsEnabled: true
+  };
+  return `
+    <div class="screen">
+      <div class="container">
+        <div class="row-between">
+          <div>
+            <h1 class="title-lg">Crea tu ficha de jugador</h1>
+            <p class="text-muted">Así entrarás en el sorteo de equipos</p>
+          </div>
+          <button class="btn-text" data-action="sign-out">Salir</button>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            ${avatarHtml(d.displayName || "Tú", d.avatarBase64, d.photoUrl, 56)}
+            <div class="col flex-1">
+              <label class="btn btn-sm btn-primary-soft" style="width:fit-content;cursor:pointer;">
+                Subir foto
+                <input type="file" accept="image/*" class="sr-only" data-action="upload-avatar-onboard" />
+              </label>
+              <span class="text-xs">Opcional · se comprime automáticamente</span>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="ob-name">Nombre o mote</label>
+            <input id="ob-name" class="input" maxlength="40" value="${esc(d.displayName)}" placeholder="Ej. Fran" data-input-target="onboard-name" />
+          </div>
+
+          ${renderPosSelectorHtml("onboard", d.primaryPos, d.secondaryPos)}
+          <div class="divider"></div>
+          ${renderStatSlidersHtml("onboard", d.stats, false)}
+
+          <button class="btn btn-primary btn-block" data-action="save-onboard" ${state.busy ? "disabled" : ""}>
+            ${state.busy ? "Guardando..." : "Guardar y continuar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderClubOnboardingScreen() {
+  return `
+    <div class="screen">
+      <div class="container">
+        <div class="row-between">
+          <div>
+            <h1 class="title-lg">Hola, ${esc(state.profile?.displayName)}</h1>
+            <p class="text-muted">Únete a tu peña o crea una nueva</p>
+          </div>
+          <button class="btn-text" data-action="sign-out">Salir</button>
+        </div>
+
+        <div class="card">
+          <h2 class="title-md">Unirme con código de invitación</h2>
+          <p class="text-muted">Pídele a un colega el código (ej. <strong>LUNES-A1B2</strong>) en la pestaña Partidos.</p>
+          <div class="field">
+            <input id="join-club-code" class="input" maxlength="20" placeholder="LUNES-XXXX" style="text-transform:uppercase;" />
+          </div>
+          <button class="btn btn-primary btn-block" data-action="join-club-submit" ${state.busy ? "disabled" : ""}>
+            Unirme a la peña
+          </button>
+        </div>
+
+        <div class="card">
+          <h2 class="title-md">Crear una peña nueva</h2>
+          <div class="field">
+            <input id="create-club-name" class="input" maxlength="50" placeholder="Ej. Pachangas de los Lunes" />
+          </div>
+          <button class="btn btn-outline btn-block" data-action="create-club-submit" ${state.busy ? "disabled" : ""}>
+            Crear peña
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderIosInstallBanner() {
+  if (!isIosSafariNotStandalone()) return "";
+  return `
+    <div class="ios-banner">
+      <div class="flex-1">
+        <strong>Instala Pachangas FC en tu iPhone:</strong> pulsa <strong>Compartir</strong> (el cuadrado con flecha arriba) en Safari y elige <strong>«Añadir a pantalla de inicio»</strong>.
+      </div>
+      <button class="btn-icon" style="width:28px;height:28px;color:inherit;" data-action="dismiss-ios-tip" aria-label="Cerrar aviso">✕</button>
+    </div>
+  `;
+}
+
+function renderMvpCard(conv) {
+  if (!conv || !conv.matchDateEpochMs) return "";
+  const nowMs = Date.now();
+  const openAt = conv.matchDateEpochMs + MVP_OPEN_DELAY_MS;
+  const closeAt = conv.matchDateEpochMs + MVP_CLOSE_DELAY_MS;
+  if (!conv.mvpVotingClosed && nowMs < conv.matchDateEpochMs) return "";
+
+  const eligible = getEligibleMvpPlayers();
+  const isEligible = eligible.some((a) => a.userId === state.user.uid);
+  const myVoteUid = conv.mvpVotes[state.user.uid] || "";
+  const myVoteName = myVoteUid
+    ? eligible.find((a) => a.userId === myVoteUid)?.displayName ||
+      [...conv.teamA, ...conv.teamB].find((s) => s.playerId === myVoteUid)?.displayName ||
+      "Jugador"
+    : "";
+  const voteCount = Object.keys(conv.mvpVotes).length;
+  const canForceClose = state.isAdmin || conv.ownerId === state.user.uid;
+
+  let subtitle = "";
+  if (conv.mvpVotingClosed) {
+    subtitle = `Recuento cerrado · ${voteCount} voto(s)`;
+  } else if (nowMs < openAt) {
+    subtitle = `Se abre en ${Math.max(1, Math.round((openAt - nowMs) / 60000))} min (1 h tras el inicio)`;
+  } else if (nowMs < closeAt) {
+    subtitle = `Abierta · ${voteCount}/${eligible.length} votos · cierra en ${Math.max(1, Math.round((closeAt - nowMs) / 60000))} min`;
+  } else {
+    subtitle = "Tiempo cumplido · cerrando recuento...";
+  }
+
+  let body = "";
+  if (conv.mvpVotingClosed) {
+    if (conv.mvpWinnerNames.length > 0) {
+      const winnerLabel =
+        conv.mvpWinnerNames.length === 1
+          ? `Ganador: ${conv.mvpWinnerNames[0]}`
+          : `Empate: ${conv.mvpWinnerNames.join(" y ")}`;
+      body = `
+        <div class="sub-surface" style="background:rgba(245,197,66,0.2);">
+          <div class="title-sm">🏆 ${esc(winnerLabel)}</div>
+          <div class="text-xs">Sumado al ranking de MVPs de la temporada.</div>
+        </div>
+      `;
+    } else {
+      body = `<p class="text-muted">La votación terminó sin votos registrados.</p>`;
+    }
+  } else if (nowMs < openAt) {
+    body = `<p class="text-muted">⏱️ Cuando pase 1 hora desde el inicio del partido se abrirá la votación entre los asistentes (sin suplentes).</p>`;
+  } else {
+    if (isEligible) {
+      if (!myVoteUid) {
+        body = `
+          <button class="btn btn-gold btn-block" data-action="open-mvp-modal" ${state.busy || eligible.length === 0 ? "disabled" : ""}>
+            🗳️ Elegir MVP del partido
+          </button>
+        `;
+      } else {
+        body = `
+          <div class="row-between">
+            <span class="title-sm truncate">✅ Tu voto: ${esc(myVoteName)}</span>
+            <button class="btn btn-sm btn-outline" data-action="open-mvp-modal" ${state.busy ? "disabled" : ""}>Cambiar</button>
+          </div>
+        `;
+      }
+    } else {
+      body = `<p class="text-muted">Solo los jugadores con cuenta confirmados en este partido pueden votar.</p>`;
+    }
+    if (canForceClose && voteCount > 0) {
+      body += `<div style="text-align:right;"><button class="btn-text" data-action="force-close-mvp" ${state.busy ? "disabled" : ""}>Cerrar votación ahora</button></div>`;
+    }
+  }
+
+  return `
+    <div class="card card-mvp">
+      <div class="row">
+        <div style="width:38px;height:38px;border-radius:50%;background:rgba(245,197,66,0.22);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0;">🏆</div>
+        <div class="col flex-1">
+          <div class="title-md">${conv.mvpVotingClosed ? "MVP del partido" : "Votación MVP del día"}</div>
+          <div class="text-xs">${esc(subtitle)}</div>
+        </div>
+      </div>
+      ${body}
+    </div>
+  `;
+}
+
+function renderMvpRankingCard() {
+  const ranking = computeMvpRanking();
+  return `
+    <div class="card">
+      <div class="row" style="gap:8px;">
+        <span style="font-size:20px;">🏆</span>
+        <span class="title-md">Ranking de MVPs · Temporada</span>
+      </div>
+      ${
+        ranking.length === 0
+          ? `<p class="text-muted">Todavía no hay MVPs esta temporada. Una hora después de cada partido se abre la votación para empezar el pique.</p>`
+          : ranking
+              .map((entry, idx) => {
+                const medal = idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `#${idx + 1}`;
+                const isMe = entry.userId === state.user?.uid;
+                return `
+                ${idx > 0 ? `<div class="divider"></div>` : ""}
+                <div class="row-between">
+                  <div class="row flex-1" style="gap:8px;min-width:0;">
+                    <span class="title-sm">${medal}</span>
+                    <span class="truncate" style="font-weight:${idx === 0 || isMe ? "800" : "600"};">${esc(entry.displayName)}${isMe ? " (Tú)" : ""}</span>
+                  </div>
+                  <span class="ovr-badge ${idx === 0 ? "ovr-gold" : "ovr-low"}">${entry.mvpCount === 1 ? "1 MVP" : `${entry.mvpCount} MVPs`}</span>
+                </div>`;
+              })
+              .join("")
+      }
+    </div>
+  `;
+}
+
+function renderAttendeeRow(att, isCompleted) {
+  const isMe = !att.guest && att.userId === state.user.uid;
+  const ovr = calculateOverall(att.stats);
+  const canEditGuest = !isCompleted && att.guest;
+  const canRemove = !isCompleted && (att.guest || isMe);
+  return `
+    <div class="card card-compact">
+      <div class="row">
+        ${avatarHtml(att.displayName, att.avatarBase64, att.photoUrl, 42, att.guest ? "avatar-guest" : "avatar-reg")}
+        <div class="col flex-1">
+          <div class="row-wrap" style="gap:6px;">
+            <span class="title-sm truncate">${esc(att.displayName)}${isMe ? " (Tú)" : ""}</span>
+            <span class="ovr-badge ${ovrBadgeClass(ovr)}">${ovr}</span>
+            ${att.guest ? `<span class="pill-guest">Suplente</span>` : ""}
+          </div>
+          <div class="row" style="gap:6px;">
+            ${posBadgeHtml(att.preferredPositions[0])}
+            ${att.preferredPositions[1] ? `<span class="text-xs">2ª: ${esc(att.preferredPositions[1])}</span>` : ""}
+          </div>
+        </div>
+        <div class="icon-btn-group">
+          ${canEditGuest ? `<button class="btn-icon" data-action="edit-guest" data-id="${esc(att.id)}" title="Editar suplente">✏️</button>` : ""}
+          ${canRemove ? `<button class="btn-icon" data-action="remove-attendee" data-id="${esc(att.id)}" title="Quitar jugador">🗑️</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPartidosTab() {
+  const activeClub = state.clubs[0];
+  const conv = getSelectedConv();
+  const confirmed = state.attendees.filter((a) => a.attendanceStatus === "CONFIRMED");
+  const declined = state.attendees.filter((a) => a.attendanceStatus === "DECLINED");
+  const myAtt = state.attendees.find((a) => !a.guest && a.userId === state.user.uid);
+  const isCompleted = conv?.status === "COMPLETED";
+  const minReq = Math.max(2, conv?.minPlayers || 14);
+  const canGenerate = Boolean(conv && confirmed.length >= minReq && !isCompleted);
+
+  const statusLabel =
+    conv?.status === "TEAMS_READY"
+      ? "EQUIPOS SORTEADOS"
+      : conv?.status === "COMPLETED"
+      ? "PARTIDO FINALIZADO"
+      : "CONVOCATORIA ABIERTA";
+
+  const pct = conv ? Math.min(100, Math.round((confirmed.length / minReq) * 100)) : 0;
+
+  return `
+    <div class="container">
+      ${renderIosInstallBanner()}
+
+      ${
+        activeClub
+          ? `
+        <div class="card card-compact">
+          <div class="row-between">
+            <div class="col flex-1">
+              <div class="title-md truncate">${esc(activeClub.name)}</div>
+              <div class="text-xs">Código: <strong>${esc(activeClub.inviteCode)}</strong> · ${activeClub.memberUids.length} miembros</div>
+            </div>
+            <div class="row" style="gap:4px;">
+              <button class="btn-icon" data-action="share-club-code" title="Compartir código">📤</button>
+              <button class="btn btn-sm btn-primary" data-action="open-create-conv">+ Convocar</button>
+            </div>
+          </div>
+        </div>`
+          : ""
+      }
+
+      ${
+        state.convocatorias.length > 1
+          ? `<div class="chips-row">
+              ${state.convocatorias
+                .map(
+                  (c) => `<button class="chip${c.id === conv?.id ? " active" : ""}" data-action="select-conv" data-id="${esc(c.id)}">${esc(c.title)}</button>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
+        !conv
+          ? `
+        <div class="card" style="text-align:center;align-items:center;padding:28px 20px;">
+          <div style="font-size:40px;">⚽</div>
+          <h2 class="title-lg">Sin convocatoria esta semana</h2>
+          <p class="text-muted">Crea el partido del próximo lunes para que se apunte la peña.</p>
+          <button class="btn btn-primary btn-block" data-action="open-create-conv">+ Crear convocatoria del lunes</button>
+        </div>`
+          : `
+        <div class="card hero-card">
+          <div class="hero-banner">
+            <div class="hero-banner-content">
+              <span class="pill pill-lime">${statusLabel}</span>
+              <div class="hero-banner-title">${esc(conv.title)}</div>
+            </div>
+          </div>
+          <div class="hero-body">
+            <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+              <span class="text-muted">📅 ${esc(formatMatchDate(conv.matchDateEpochMs))}</span>
+              ${conv.location ? `<span class="text-muted">📍 ${esc(conv.location)}</span>` : ""}
+            </div>
+
+            <div class="col" style="gap:6px;">
+              <div class="row-between">
+                <span class="title-sm text-emerald">${confirmed.length} / ${minReq} confirmados</span>
+                <span class="text-xs">${confirmed.length >= minReq ? "¡Mínimo alcanzado!" : `Faltan ${minReq - confirmed.length}`}</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill${confirmed.length >= minReq ? " full" : ""}" style="width:${pct}%"></div>
+              </div>
+            </div>
+
+            ${
+              !isCompleted
+                ? `<div class="btn-pair">
+                    <button class="btn ${myAtt?.attendanceStatus === "CONFIRMED" ? "btn-primary" : "btn-primary-soft"}" data-action="confirm-yes" ${state.busy ? "disabled" : ""}>
+                      ${myAtt?.attendanceStatus === "CONFIRMED" ? "✓ Confirmado" : "¡Voy a jugar!"}
+                    </button>
+                    <button class="btn ${myAtt?.attendanceStatus === "DECLINED" ? "btn-danger-outline" : "btn-outline"}" data-action="confirm-no" ${state.busy ? "disabled" : ""}>
+                      ✕ No voy
+                    </button>
+                  </div>`
+                : ""
+            }
+          </div>
+        </div>
+
+        ${renderMvpCard(conv)}
+
+        <div class="card">
+          <div class="title-md">${canGenerate ? `¡Ya sois ${confirmed.length}! Listos para sortear` : isCompleted ? "Partido finalizado" : `Faltan ${minReq - confirmed.length} para llegar a ${minReq}`}</div>
+          <p class="text-muted">Se priorizará la posición principal y se usará la secundaria como comodín.</p>
+          <div class="switch-row">
+            <div class="col flex-1">
+              <span class="title-sm">Equilibrar por media</span>
+              <span class="text-xs">${state.balanceByRating ? "Nivela las medias de ambos equipos." : "Solo aleatorio por posición."}</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-action="toggle-balance" ${state.balanceByRating ? "checked" : ""} ${isCompleted ? "disabled" : ""} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="btn-pair">
+            <button class="btn btn-outline" data-action="open-add-sub" ${isCompleted || state.busy ? "disabled" : ""}>👤+ Suplente</button>
+            <button class="btn btn-primary" data-action="generate-teams" ${!canGenerate || state.busy ? "disabled" : ""}>
+              🔀 ${conv.status === "TEAMS_READY" ? "Re-sortear" : "Sortear equipos"}
+            </button>
+          </div>
+        </div>
+
+        <div class="row-between" style="padding:2px 2px 0;">
+          <span class="title-md">Confirmados (${confirmed.length})</span>
+          ${!isCompleted ? `<button class="btn-text" data-action="open-add-sub">+ Añadir sin app</button>` : ""}
+        </div>
+
+        ${
+          confirmed.length === 0
+            ? `<div class="sub-surface"><p class="text-muted">Aún no hay jugadores confirmados. Pulsa «¡Voy a jugar!» para abrir la lista.</p></div>`
+            : `<div class="list-gap">${confirmed.map((a) => renderAttendeeRow(a, isCompleted)).join("")}</div>`
+        }
+
+        ${
+          declined.length > 0
+            ? `<div class="title-sm text-muted" style="margin-top:6px;">No asisten (${declined.length})</div>
+               <div class="list-gap">${declined.map((a) => renderAttendeeRow(a, true)).join("")}</div>`
+            : ""
+        }`
+      }
+
+      ${renderMvpRankingCard()}
+    </div>
+  `;
+}
+
+function groupByLine(slots, reverse = false) {
+  const order = reverse ? ["DEL", "MED", "DEF", "POR"] : ["POR", "DEF", "MED", "DEL"];
+  return order
+    .map((pos) => slots.filter((s) => String(s.assignedPosition).toUpperCase() === pos))
+    .filter((row) => row.length > 0);
+}
+
+function renderEquiposTab() {
+  const conv = getSelectedConv();
+  if (!conv) {
+    return `
+      <div class="container">
+        <div class="card" style="text-align:center;align-items:center;padding:28px 20px;">
+          <div style="font-size:40px;">📋</div>
+          <h2 class="title-lg">Sin equipos todavía</h2>
+          <p class="text-muted">Ve a la pestaña Partidos y crea una convocatoria para sortear.</p>
+          <button class="btn btn-primary" data-action="go-tab" data-tab="partidos">Ir a Partidos</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const teamA = conv.teamA || [];
+  const teamB = conv.teamB || [];
+  const hasTeams = teamA.length > 0 && teamB.length > 0;
+  const isCompleted = conv.status === "COMPLETED";
+  const avg = (team) => (team.length ? (team.reduce((acc, s) => acc + (Number(s.overall) || 60), 0) / team.length).toFixed(1) : "0.0");
+
+  return `
+    <div class="container">
+      <div class="row-between">
+        <div class="col flex-1">
+          <h1 class="title-lg truncate">${esc(conv.title)}</h1>
+          <p class="text-muted">${esc(formatMatchDate(conv.matchDateEpochMs))}</p>
+        </div>
+        ${hasTeams ? `<button class="btn-icon" data-action="share-teams" title="Compartir equipos">📤</button>` : ""}
+      </div>
+
+      ${
+        !hasTeams
+          ? `
+        <div class="card" style="text-align:center;align-items:center;padding:26px 20px;">
+          <div style="font-size:38px;">🔀</div>
+          <h2 class="title-md">Equipos aún sin sortear</h2>
+          <p class="text-muted">Confirma al menos ${conv.minPlayers} jugadores en Partidos y pulsa Sortear equipos.</p>
+          <button class="btn btn-primary" data-action="go-tab" data-tab="partidos">Ir a Partidos</button>
+        </div>`
+          : `
+        <div class="card">
+          <div class="row-between">
+            <div class="row" style="gap:8px;">
+              <span class="team-dot" style="background:var(--blue);"></span>
+              <div>
+                <div class="title-sm">Equipo Azul (${teamA.length})</div>
+                <div class="text-xs">Media ${avg(teamA)}</div>
+              </div>
+            </div>
+            <span class="title-sm text-muted">VS</span>
+            <div class="row" style="gap:8px;text-align:right;">
+              <div>
+                <div class="title-sm">Equipo Naranja (${teamB.length})</div>
+                <div class="text-xs">Media ${avg(teamB)}</div>
+              </div>
+              <span class="team-dot" style="background:var(--coral);"></span>
+            </div>
+          </div>
+
+          <div class="btn-pair-equal">
+            <button class="btn btn-sm ${state.teamsView === "pitch" ? "btn-primary-soft" : "btn-outline"}" data-action="teams-view" data-view="pitch">Pizarra</button>
+            <button class="btn btn-sm ${state.teamsView === "list" ? "btn-primary-soft" : "btn-outline"}" data-action="teams-view" data-view="list">Lista</button>
+          </div>
+        </div>
+
+        ${
+          state.teamsView === "pitch"
+            ? `
+          <div class="pitch">
+            <div class="pitch-box-top"></div>
+            <div class="pitch-line-mid"></div>
+            <div class="pitch-circle"></div>
+            <div class="pitch-box-bottom"></div>
+
+            <div class="pitch-half">
+              ${groupByLine(teamA, false)
+                .map(
+                  (line) => `<div class="pitch-row">
+                  ${line
+                    .map(
+                      (p) => `<div class="pitch-player">
+                      <div class="pitch-dot team-a">${esc(p.assignedPosition)}</div>
+                      <span class="pitch-name">${esc(p.displayName)}</span>
+                    </div>`
+                    )
+                    .join("")}
+                </div>`
+                )
+                .join("")}
+            </div>
+
+            <div class="pitch-half">
+              ${groupByLine(teamB, true)
+                .map(
+                  (line) => `<div class="pitch-row">
+                  ${line
+                    .map(
+                      (p) => `<div class="pitch-player">
+                      <div class="pitch-dot team-b">${esc(p.assignedPosition)}</div>
+                      <span class="pitch-name">${esc(p.displayName)}</span>
+                    </div>`
+                    )
+                    .join("")}
+                </div>`
+                )
+                .join("")}
+            </div>
+          </div>
+          <p class="text-xs" style="text-align:center;">Arriba: Equipo Azul · Abajo: Equipo Naranja</p>`
+            : `
+          <div class="card">
+            <div class="row" style="gap:8px;"><span class="team-dot" style="background:var(--blue);"></span><span class="title-md">Equipo Azul · Media ${avg(teamA)}</span></div>
+            ${teamA
+              .map(
+                (p) => `<div class="row-between">
+                <div class="row" style="gap:8px;min-width:0;">
+                  ${posBadgeHtml(p.assignedPosition, !p.naturalPosition)}
+                  <span class="truncate">${esc(p.displayName)}${p.guest ? " (Sup.)" : ""}</span>
+                </div>
+                <span class="ovr-badge ${ovrBadgeClass(Number(p.overall) || 60)}">${esc(p.overall)}</span>
+              </div>`
+              )
+              .join("")}
+          </div>
+          <div class="card">
+            <div class="row" style="gap:8px;"><span class="team-dot" style="background:var(--coral);"></span><span class="title-md">Equipo Naranja · Media ${avg(teamB)}</span></div>
+            ${teamB
+              .map(
+                (p) => `<div class="row-between">
+                <div class="row" style="gap:8px;min-width:0;">
+                  ${posBadgeHtml(p.assignedPosition, !p.naturalPosition)}
+                  <span class="truncate">${esc(p.displayName)}${p.guest ? " (Sup.)" : ""}</span>
+                </div>
+                <span class="ovr-badge ${ovrBadgeClass(Number(p.overall) || 60)}">${esc(p.overall)}</span>
+              </div>`
+              )
+              .join("")}
+          </div>`
+        }
+
+        ${
+          !isCompleted
+            ? `<div class="btn-pair-equal">
+                <button class="btn btn-outline" data-action="generate-teams" ${state.busy ? "disabled" : ""}>🔀 Re-sortear</button>
+                <button class="btn btn-primary" data-action="mark-completed" ${state.busy ? "disabled" : ""}>✓ Finalizar partido</button>
+              </div>`
+            : `<div class="sub-surface" style="text-align:center;"><span class="title-sm">Partido marcado como finalizado</span></div>`
+        }`
+      }
+    </div>
+  `;
+}
+
+function renderPerfilTab() {
+  const p = state.profile;
+  const d = state.profileDraft;
+  const ovr = calculateOverall(p.stats);
+  const statsLockedForUser = p.statsLocked && !state.isAdmin;
+
+  return `
+    <div class="container">
+      <div class="card">
+        <div class="row">
+          ${avatarHtml(p.displayName, p.avatarBase64, p.photoUrl, 58)}
+          <div class="col flex-1">
+            <div class="row-wrap" style="gap:6px;">
+              <span class="title-lg truncate">${esc(p.displayName)}</span>
+              <span class="ovr-badge ${ovrBadgeClass(ovr)}">${ovr}</span>
+            </div>
+            <div class="row-wrap" style="gap:6px;">
+              ${posBadgeHtml(p.preferredPositions[0])}
+              ${p.preferredPositions[1] ? `<span class="text-xs">2ª: ${esc(p.preferredPositions[1])}</span>` : ""}
+              ${p.statsLocked ? `<span class="pill-lock">🔒 Notas fijadas</span>` : ""}
+            </div>
+          </div>
+        </div>
+        <div class="mini-stats">
+          ${STAT_META.map(
+            ([k, short]) => `<div><div class="mini-stat-label">${short}</div><div class="mini-stat-val">${p.stats[k]}</div></div>`
+          ).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="title-md">Editar ficha de jugador</h2>
+        <div class="row">
+          ${avatarHtml(d.displayName || p.displayName, d.avatarBase64, d.photoUrl, 48)}
+          <div class="row" style="gap:8px;flex-wrap:wrap;">
+            <label class="btn btn-sm btn-primary-soft" style="cursor:pointer;">
+              Cambiar foto
+              <input type="file" accept="image/*" class="sr-only" data-action="upload-avatar-profile" />
+            </label>
+            ${
+              d.avatarBase64 || d.photoUrl
+                ? `<button class="btn btn-sm btn-outline" data-action="clear-avatar-profile">Quitar</button>`
+                : ""
+            }
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="prof-name">Nombre o mote</label>
+          <input id="prof-name" class="input" maxlength="40" value="${esc(d.displayName)}" data-input-target="profile-name" />
+        </div>
+
+        ${renderPosSelectorHtml("profile", d.primaryPos, d.secondaryPos)}
+        <div class="divider"></div>
+        ${statsLockedForUser ? `<p class="text-xs" style="color:var(--red);font-weight:700;">🔒 Un administrador ha fijado tus estadísticas.</p>` : ""}
+        ${renderStatSlidersHtml("profile", d.stats, statsLockedForUser)}
+
+        <p class="text-xs">Si guardas una media de ${CONSEJO_THRESHOLD} o más, se convocará automáticamente al Consejo del BAR.</p>
+
+        <button class="btn btn-primary btn-block" data-action="save-profile" ${state.busy ? "disabled" : ""}>
+          ${state.busy ? "Guardando..." : "Guardar cambios"}
+        </button>
+      </div>
+
+      <div class="card">
+        <h2 class="title-md">Mis peñas</h2>
+        ${state.clubs
+          .map(
+            (c) => `
+          <div class="sub-surface row-between">
+            <div class="col flex-1">
+              <span class="title-sm truncate">${esc(c.name)}</span>
+              <span class="text-xs">Código: <strong>${esc(c.inviteCode)}</strong> · ${c.memberUids.length} miembros</span>
+            </div>
+            <button class="btn btn-sm btn-outline" data-action="copy-code" data-code="${esc(c.inviteCode)}">Copiar</button>
+          </div>`
+          )
+          .join("")}
+        <div class="row" style="gap:8px;">
+          <input id="profile-join-code" class="input flex-1" placeholder="Unirse (LUNES-XXXX)" style="text-transform:uppercase;height:44px;" />
+          <button class="btn btn-sm btn-primary" style="height:44px;" data-action="profile-join-club" ${state.busy ? "disabled" : ""}>Unirme</button>
+        </div>
+      </div>
+
+      ${
+        state.isAdmin
+          ? `
+        <div class="card">
+          <h2 class="title-md">🛡️ Panel de administrador</h2>
+          <p class="text-muted">Ajusta fichas, medias o bloquea estadísticas de cualquier jugador.</p>
+          <div class="list-gap">
+            ${state.allPlayers
+              .map((pl) => {
+                const plOvr = calculateOverall(pl.stats);
+                return `
+                <div class="sub-surface row-between">
+                  <div class="row flex-1" style="min-width:0;">
+                    ${avatarHtml(pl.displayName, pl.avatarBase64, pl.photoUrl, 36)}
+                    <div class="col flex-1">
+                      <div class="row" style="gap:6px;">
+                        <span class="title-sm truncate">${esc(pl.displayName)}${pl.id === state.user.uid ? " (Tú)" : ""}</span>
+                        <span class="ovr-badge ${ovrBadgeClass(plOvr)}">${plOvr}</span>
+                        ${pl.statsLocked ? `<span class="text-xs">🔒</span>` : ""}
+                      </div>
+                      <span class="text-xs">${esc((pl.preferredPositions || ["MED"]).join(" / "))}</span>
+                    </div>
+                  </div>
+                  <button class="btn-icon" data-action="admin-edit-player" data-id="${esc(pl.id)}" title="Editar ficha">✏️</button>
+                </div>`;
+              })
+              .join("")}
+          </div>
+        </div>`
+          : ""
+      }
+
+      <button class="btn btn-outline btn-block" data-action="sign-out">Cerrar sesión</button>
+    </div>
+  `;
+}
+
+function renderConsejoOverlay(activeCase) {
+  const uid = state.user.uid;
+  const isOffender = activeCase.id === uid;
+  const totalYes = Object.keys(activeCase.votesYes).length;
+  const totalNo = Object.keys(activeCase.votesNo).length;
+  const totalVotes = totalYes + totalNo;
+  const hasVoted = Boolean(activeCase.votesYes[uid] || activeCase.votesNo[uid]);
+  const myVoteYes = Boolean(activeCase.votesYes[uid]);
+  const yesPct = totalVotes > 0 ? Math.round((totalYes / totalVotes) * 100) : 50;
+  const clubOwnerId = state.clubs.find((c) => c.id === activeCase.clubId)?.ownerId;
+  const canClose = state.isAdmin || clubOwnerId === uid;
+
+  return `
+    <div class="consejo-overlay">
+      <div class="consejo-inner">
+        <div class="row-between" style="width:100%;">
+          <span style="font-size:11px;font-weight:800;color:#E5C158;letter-spacing:0.04em;">PACHANGAS FC · CONSEJO DEL BAR</span>
+          <div class="row" style="gap:4px;">
+            <button class="btn-icon" style="color:#E5C158;" data-action="consejo-mute" title="Silenciar o activar audio">
+              ${consejoAudioMuted ? "🔇" : "🔊"}
+            </button>
+            <button class="btn-icon" style="color:#E5C158;" data-action="consejo-dismiss" title="Cerrar">✕</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="consejo-title-big">EL CONSEJO DEL BAR</div>
+          <div class="consejo-subtitle">HA SIDO CONVOCADO</div>
+        </div>
+
+        <div class="consejo-alert">
+          EL JUGADOR ${esc(activeCase.offenderName.toUpperCase())} HA INCURRIDO EN BLASFEMIA
+        </div>
+
+        <div class="consejo-meme-box">
+          <img src="assets/meme_consejo_bar.jpg" alt="El Consejo del BAR" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+          <div style="display:none;flex-direction:column;align-items:center;gap:8px;padding:18px;text-align:center;color:#B7C2BA;">
+            <span style="font-size:52px;">🔨</span>
+            <span style="font-size:12px;">Opcional: sube <code>meme_consejo_bar.jpg</code> en <code>docs/assets/</code></span>
+          </div>
+          <div class="consejo-scroll-badge">HORA DE DELIBERAR</div>
+        </div>
+
+        <div class="consejo-card">
+          <div class="row-between">
+            <div class="row flex-1" style="min-width:0;">
+              ${avatarHtml(activeCase.offenderName, activeCase.offenderAvatarBase64, activeCase.offenderPhotoUrl, 44)}
+              <div class="col flex-1">
+                <span style="font-size:17px;font-weight:800;color:#FFF;" class="truncate">${esc(activeCase.offenderName)}</span>
+                <span style="font-size:12px;color:#A7B3AC;">¿Pretende tener esta media de crack?</span>
+              </div>
+            </div>
+            <span class="ovr-badge ovr-gold">${activeCase.overall}</span>
+          </div>
+          <div class="divider" style="background:#26332A;"></div>
+          <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;text-align:center;">
+            ${STAT_META.map(
+              ([k, short]) => `<div><div style="font-size:10px;color:#A7B3AC;font-weight:700;">${short}</div><div style="font-size:14px;font-weight:800;color:#FFF;">${activeCase.stats[k]}</div></div>`
+            ).join("")}
+          </div>
+          <div style="font-size:12px;color:#E5C158;text-align:center;">Se ha puesto ${activeCase.overall} de media. ¿Se le mantiene o se le baja?</div>
+        </div>
+
+        ${
+          isOffender
+            ? `
+          <div class="consejo-card" style="text-align:center;">
+            <div style="font-size:13px;font-weight:800;color:#E5C158;">Tu destino está en manos del Consejo (no puedes votarte)</div>
+            <div style="font-size:12px;color:#D5DDD8;">Votación actual: ${totalYes} SÍ vs ${totalNo} NO</div>
+            <div class="consejo-bar-track"><div class="consejo-bar-fill" style="width:${yesPct}%"></div></div>
+          </div>`
+            : !hasVoted
+            ? `
+          <div class="btn-pair-equal" style="width:100%;">
+            <button class="btn" style="background:#1E5128;color:#FFF;" data-action="consejo-vote-yes" ${state.busy ? "disabled" : ""}>👍 SÍ (Mantener)</button>
+            <button class="btn" style="background:#7A1C1C;color:#FFF;" data-action="consejo-vote-no" ${state.busy ? "disabled" : ""}>🔨 NO (¡Bájale!)</button>
+          </div>`
+            : `
+          <div class="consejo-card" style="text-align:center;">
+            <div style="font-size:13px;font-weight:800;color:${myVoteYes ? "#66BB6A" : "#FF6B6B"};">
+              ${myVoteYes ? "Has votado: SÍ, se la mantiene" : "Has votado: NO, ¡que se la baje!"}
+            </div>
+            <div style="font-size:12px;color:#D5DDD8;">Votación actual: ${totalYes} SÍ vs ${totalNo} NO</div>
+            <div class="consejo-bar-track"><div class="consejo-bar-fill" style="width:${yesPct}%"></div></div>
+            <button class="btn btn-sm btn-outline" style="color:#D5DDD8;border-color:#3E5748;margin-top:4px;" data-action="${myVoteYes ? "consejo-vote-no" : "consejo-vote-yes"}" ${state.busy ? "disabled" : ""}>
+              ${myVoteYes ? "Cambiar a NO" : "Cambiar a SÍ"}
+            </button>
+          </div>`
+        }
+
+        ${
+          canClose
+            ? `<button class="btn btn-block" style="border:1.5px solid #E5C158;color:#E5C158;background:transparent;" data-action="consejo-close-case" ${state.busy ? "disabled" : ""}>
+                🔨 Cerrar caso (dictar sentencia)
+              </button>`
+            : ""
+        }
+
+        <button class="btn-text" style="color:#E5C158;" data-action="consejo-dismiss">
+          ${hasVoted || isOffender ? "Cerrar deliberación" : "Decidir más tarde"}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderModal() {
+  const m = state.modal;
+  if (!m) {
+    $modalRoot.innerHTML = "";
+    document.body.classList.toggle("modal-open", Boolean(getActiveConsejoCase()));
+    return;
+  }
+  document.body.classList.add("modal-open");
+
+  if (m.type === "create-conv") {
+    $modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal-sheet">
+          <h2 class="title-lg">Nueva convocatoria</h2>
+          <div class="field">
+            <label for="mc-title">Título del partido</label>
+            <input id="mc-title" class="input" maxlength="80" value="${esc(m.title)}" />
+          </div>
+          <div class="field">
+            <label for="mc-loc">Campo / Lugar</label>
+            <input id="mc-loc" class="input" maxlength="80" value="${esc(m.location)}" />
+          </div>
+          <div class="field">
+            <label for="mc-date">Fecha y hora</label>
+            <input id="mc-date" type="datetime-local" class="input" value="${esc(m.dateValue)}" />
+          </div>
+          <div class="row-between">
+            <span class="title-sm">Mínimo para sortear</span>
+            <div class="row" style="gap:6px;">
+              <button type="button" class="btn btn-sm btn-outline" data-action="mc-min-dec">-2</button>
+              <strong id="mc-min-val">${m.minPlayers}</strong>
+              <button type="button" class="btn btn-sm btn-outline" data-action="mc-min-inc">+2</button>
+            </div>
+          </div>
+          <div class="btn-pair-equal">
+            <button class="btn btn-outline" data-action="close-modal">Cancelar</button>
+            <button class="btn btn-primary" data-action="submit-create-conv" ${state.busy ? "disabled" : ""}>Crear partido</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (m.type === "substitute") {
+    const isEdit = Boolean(m.attId);
+    $modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal-sheet">
+          <h2 class="title-lg">${isEdit ? "Editar suplente" : "Añadir suplente sin app"}</h2>
+          <p class="text-muted">Indica su nombre, posiciones y una media orientativa para el sorteo.</p>
+          <div class="field">
+            <label for="sub-name">Nombre</label>
+            <input id="sub-name" class="input" maxlength="40" placeholder="Ej. Javi (amigo de Fran)" value="${esc(m.name)}" />
+          </div>
+          ${renderPosSelectorHtml("sub", m.primaryPos, m.secondaryPos)}
+          <div class="stat-row">
+            <div class="row-between">
+              <span class="title-sm">Media estimada</span>
+              <span class="ovr-badge ${ovrBadgeClass(m.overall)}" id="sub-ovr-badge">${m.overall}</span>
+            </div>
+            <input type="range" min="1" max="99" value="${m.overall}" data-action="sub-overall" />
+          </div>
+          <div class="btn-pair-equal">
+            <button class="btn btn-outline" data-action="close-modal">Cancelar</button>
+            <button class="btn btn-primary" data-action="submit-sub" ${state.busy ? "disabled" : ""}>${isEdit ? "Guardar" : "Sumar al equipo"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (m.type === "mvp") {
+    const conv = getSelectedConv();
+    const eligible = getEligibleMvpPlayers();
+    const candidates = eligible.length > 1 ? eligible.filter((a) => a.userId !== state.user.uid) : eligible;
+    $modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal-sheet">
+          <h2 class="title-lg">🏆 Votar MVP del día</h2>
+          <p class="text-muted">${eligible.length > 1 ? "Elige al mejor del partido (solo jugadores con cuenta, sin suplentes ni autovoto)." : "Modo prueba: eres el único confirmado con cuenta."}</p>
+          <div class="scroll-list">
+            ${candidates
+              .map(
+                (p) => `
+              <div class="radio-option${m.selectedUid === p.userId ? " selected" : ""}" data-action="mvp-select" data-uid="${esc(p.userId)}">
+                ${avatarHtml(p.displayName, p.avatarBase64, p.photoUrl, 36)}
+                <div class="col flex-1">
+                  <span class="title-sm truncate">${esc(p.displayName)}</span>
+                  <span>${posBadgeHtml(p.preferredPositions[0])}</span>
+                </div>
+                <span>${m.selectedUid === p.userId ? "●" : "○"}</span>
+              </div>`
+              )
+              .join("")}
+          </div>
+          <div class="btn-pair-equal">
+            <button class="btn btn-outline" data-action="close-modal">Cancelar</button>
+            <button class="btn btn-primary" data-action="submit-mvp" ${!m.selectedUid || !conv || state.busy ? "disabled" : ""}>Enviar voto</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (m.type === "admin-edit") {
+    $modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal-sheet">
+          <h2 class="title-lg">Editar ficha (Admin)</h2>
+          <div class="field">
+            <label for="adm-name">Nombre</label>
+            <input id="adm-name" class="input" maxlength="40" value="${esc(m.displayName)}" />
+          </div>
+          ${renderPosSelectorHtml("adm", m.primaryPos, m.secondaryPos)}
+          <div class="divider"></div>
+          ${renderStatSlidersHtml("adm", m.stats, false)}
+          <div class="switch-row">
+            <span class="title-sm">Bloquear que el jugador edite sus notas</span>
+            <label class="switch">
+              <input type="checkbox" id="adm-locked" ${m.statsLocked ? "checked" : ""} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="switch-row">
+            <span class="title-sm">Eliminar foto actual</span>
+            <label class="switch">
+              <input type="checkbox" id="adm-clear-photo" ${m.clearPhoto ? "checked" : ""} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="btn-pair-equal">
+            <button class="btn btn-outline" data-action="close-modal">Cancelar</button>
+            <button class="btn btn-primary" data-action="submit-admin-edit" ${state.busy ? "disabled" : ""}>Guardar</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+}
+
+function render() {
+  if (state.configMissing) {
+    stopConsejoAudio();
+    $app.innerHTML = renderConfigMissingScreen();
+    renderModal();
+    return;
+  }
+  if (state.booting) {
+    $app.innerHTML = `<div class="loading-screen"><div class="spinner"></div><p class="text-muted">Cargando Pachangas FC...</p></div>`;
+    renderModal();
+    return;
+  }
+  if (!state.user) {
+    stopConsejoAudio();
+    $app.innerHTML = renderAuthScreen();
+    renderModal();
+    return;
+  }
+  if (!state.profileLoaded || !state.clubsLoaded) {
+    $app.innerHTML = `<div class="loading-screen"><div class="spinner"></div><p class="text-muted">Sincronizando tu peña...</p></div>`;
+    renderModal();
+    return;
+  }
+  if (!state.profile) {
+    stopConsejoAudio();
+    $app.innerHTML = renderOnboardingProfileScreen();
+    renderModal();
+    return;
+  }
+  if (state.clubs.length === 0) {
+    stopConsejoAudio();
+    $app.innerHTML = renderClubOnboardingScreen();
+    renderModal();
+    return;
+  }
+
+  const activeCase = getActiveConsejoCase();
+  syncConsejoAudio(activeCase);
+
+  if (activeCase) {
+    $app.innerHTML = renderConsejoOverlay(activeCase);
+    renderModal();
+    return;
+  }
+
+  const content =
+    state.tab === "equipos"
+      ? renderEquiposTab()
+      : state.tab === "perfil"
+      ? renderPerfilTab()
+      : renderPartidosTab();
+
+  $app.innerHTML = `
+    <div class="screen screen-main">
+      ${content}
+    </div>
+    ${
+      state.consejoCases.length > 0
+        ? `<button class="fab-consejo" data-action="open-consejo-fab">🔨 Consejo (${state.consejoCases.length})</button>`
+        : ""
+    }
+    <nav class="bottom-nav" aria-label="Navegación principal">
+      <button class="nav-item${state.tab === "partidos" ? " active" : ""}" data-action="go-tab" data-tab="partidos">
+        <span class="nav-icon-pill">📅</span>
+        <span>Partidos</span>
+      </button>
+      <button class="nav-item${state.tab === "equipos" ? " active" : ""}" data-action="go-tab" data-tab="equipos">
+        <span class="nav-icon-pill">👥</span>
+        <span>Equipos</span>
+      </button>
+      <button class="nav-item${state.tab === "perfil" ? " active" : ""}" data-action="go-tab" data-tab="perfil">
+        <span class="nav-icon-pill">👤</span>
+        <span>Perfil</span>
+      </button>
+    </nav>
+  `;
+  renderModal();
+}
+
+// ---------- Event Delegation ----------
+
+async function copyOrShare(title, text) {
+  if (navigator.share) {
+    try {
+      await navigator.share({ title, text });
+      return;
+    } catch {}
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("Copiado al portapapeles");
+  } catch {
+    showToast(text);
+  }
+}
+
+document.addEventListener("input", (e) => {
+  const el = e.target;
+  if (el.dataset.inputTarget === "onboard-name" && state.onboardDraft) {
+    state.onboardDraft.displayName = el.value;
+    return;
+  }
+  if (el.dataset.inputTarget === "profile-name" && state.profileDraft) {
+    state.profileDraft.displayName = el.value;
+    return;
+  }
+  if (el.id === "mc-title" && state.modal?.type === "create-conv") {
+    state.modal.title = el.value;
+    return;
+  }
+  if (el.id === "mc-loc" && state.modal?.type === "create-conv") {
+    state.modal.location = el.value;
+    return;
+  }
+  if (el.id === "mc-date" && state.modal?.type === "create-conv") {
+    state.modal.dateValue = el.value;
+    return;
+  }
+  if (el.id === "sub-name" && state.modal?.type === "substitute") {
+    state.modal.name = el.value;
+    return;
+  }
+  if (el.id === "adm-name" && state.modal?.type === "admin-edit") {
+    state.modal.displayName = el.value;
+    return;
+  }
+  if (el.dataset.action === "sub-overall" && state.modal?.type === "substitute") {
+    const val = Math.round(Number(el.value));
+    state.modal.overall = val;
+    const badge = document.getElementById("sub-ovr-badge");
+    if (badge) {
+      badge.textContent = String(val);
+      badge.className = `ovr-badge ${ovrBadgeClass(val)}`;
+    }
+    return;
+  }
+  if (el.dataset.statPrefix && el.dataset.statKey) {
+    const prefix = el.dataset.statPrefix;
+    const key = el.dataset.statKey;
+    const val = Math.round(Number(el.value));
+    let targetStats = null;
+    if (prefix === "onboard" && state.onboardDraft) targetStats = state.onboardDraft.stats;
+    else if (prefix === "profile" && state.profileDraft) targetStats = state.profileDraft.stats;
+    else if (prefix === "adm" && state.modal?.type === "admin-edit") targetStats = state.modal.stats;
+    if (targetStats) {
+      targetStats[key] = val;
+      const valEl = document.getElementById(`${prefix}-val-${key}`);
+      if (valEl) valEl.textContent = String(val);
+      const ovrEl = document.getElementById(`${prefix}-ovr`);
+      if (ovrEl) {
+        const ovr = calculateOverall(targetStats);
+        ovrEl.textContent = String(ovr);
+        ovrEl.className = `ovr-badge ${ovrBadgeClass(ovr)}`;
+      }
+    }
+  }
+});
+
+document.addEventListener("change", async (e) => {
+  const el = e.target;
+  if (el.dataset.action === "toggle-balance") {
+    state.balanceByRating = el.checked;
+    render();
+    return;
+  }
+  if (el.id === "adm-locked" && state.modal?.type === "admin-edit") {
+    state.modal.statsLocked = el.checked;
+    return;
+  }
+  if (el.id === "adm-clear-photo" && state.modal?.type === "admin-edit") {
+    state.modal.clearPhoto = el.checked;
+    return;
+  }
+  if (el.dataset.action === "upload-avatar-onboard" || el.dataset.action === "upload-avatar-profile") {
+    const file = el.files?.[0];
+    if (!file) return;
+    try {
+      const b64 = await compressImageToBase64(file);
+      if (el.dataset.action === "upload-avatar-onboard" && state.onboardDraft) {
+        state.onboardDraft.avatarBase64 = b64;
+        state.onboardDraft.photoUrl = "";
+      } else if (state.profileDraft) {
+        state.profileDraft.avatarBase64 = b64;
+        state.profileDraft.photoUrl = "";
+      }
+      render();
+    } catch (err) {
+      showToast(err.message || "Error al procesar la imagen.");
+    }
+  }
+});
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const action = btn.dataset.action;
+
+  if (action === "modal-backdrop" && e.target !== btn) return;
+  if (action === "modal-backdrop" || action === "close-modal") {
+    state.modal = null;
+    renderModal();
+    return;
+  }
+
+  // Auth & Navigation
+  if (action === "login-google") return handleGoogleLogin();
+  if (action === "sign-out") return handleSignOut();
+  if (action === "go-tab") {
+    state.tab = btn.dataset.tab;
+    window.scrollTo({ top: 0, behavior: "instant" });
+    render();
+    return;
+  }
+  if (action === "teams-view") {
+    state.teamsView = btn.dataset.view;
+    render();
+    return;
+  }
+  if (action === "dismiss-ios-tip") {
+    state.iosBannerDismissed = true;
+    localStorage.setItem("pfc_ios_tip_dismissed", "1");
+    render();
+    return;
+  }
+
+  // Position selector chips
+  const posMatch = action.match(/^(onboard|profile|sub|adm)-(primary|secondary)$/);
+  if (posMatch) {
+    const [, prefix, kind] = posMatch;
+    const pos = btn.dataset.pos || "";
+    const target =
+      prefix === "onboard"
+        ? state.onboardDraft
+        : prefix === "profile"
+        ? state.profileDraft
+        : prefix === "sub" && state.modal?.type === "substitute"
+        ? state.modal
+        : prefix === "adm" && state.modal?.type === "admin-edit"
+        ? state.modal
+        : null;
+    if (target) {
+      if (kind === "primary") {
+        target.primaryPos = pos;
+        if (target.secondaryPos === pos) target.secondaryPos = "";
+      } else {
+        target.secondaryPos = pos;
+      }
+      render();
+    }
+    return;
+  }
+
+  // Onboarding Profile & Profile Tab
+  if (action === "save-onboard") {
+    await runAction(() => savePlayerProfile(state.onboardDraft), "Perfil guardado");
+    return;
+  }
+  if (action === "clear-avatar-profile" && state.profileDraft) {
+    state.profileDraft.avatarBase64 = "";
+    state.profileDraft.photoUrl = "";
+    render();
+    return;
+  }
+  if (action === "save-profile") {
+    await runAction(() => savePlayerProfile(state.profileDraft), "Perfil guardado");
+    return;
+  }
+
+  // Clubs
+  if (action === "create-club-submit") {
+    const name = document.getElementById("create-club-name")?.value || "";
+    await runAction(() => createClub(name), (code) => `Peña creada. Código: ${code}`);
+    return;
+  }
+  if (action === "join-club-submit") {
+    const code = document.getElementById("join-club-code")?.value || "";
+    await runAction(() => joinClubByCode(code), (n) => `Te has unido a ${n}`);
+    return;
+  }
+  if (action === "profile-join-club") {
+    const code = document.getElementById("profile-join-code")?.value || "";
+    await runAction(() => joinClubByCode(code), (n) => `Te has unido a ${n}`);
+    return;
+  }
+  if (action === "copy-code") {
+    await copyOrShare("Código Pachangas FC", btn.dataset.code || "");
+    return;
+  }
+  if (action === "share-club-code") {
+    const club = state.clubs[0];
+    if (club) {
+      await copyOrShare(
+        "Pachangas FC",
+        `¡Apúntate al partido del lunes en Pachangas FC! Peña '${club.name}' · Código: ${club.inviteCode} · Web iPhone/Android: ${window.location.href}`
+      );
+    }
+    return;
+  }
+
+  // Convocatorias
+  if (action === "select-conv") {
+    const id = btn.dataset.id;
+    state.selectedConvId = id;
+    subscribeAttendees(id);
+    return;
+  }
+  if (action === "open-create-conv") {
+    state.modal = {
+      type: "create-conv",
+      title: "Partido de los Lunes",
+      location: "Polideportivo Municipal",
+      dateValue: toDatetimeLocalValue(nextMondayEpochMs(20, 0)),
+      minPlayers: 14
+    };
+    renderModal();
+    return;
+  }
+  if (action === "mc-min-dec" && state.modal?.type === "create-conv") {
+    state.modal.minPlayers = Math.max(4, state.modal.minPlayers - 2);
+    document.getElementById("mc-min-val").textContent = String(state.modal.minPlayers);
+    return;
+  }
+  if (action === "mc-min-inc" && state.modal?.type === "create-conv") {
+    state.modal.minPlayers = Math.min(24, state.modal.minPlayers + 2);
+    document.getElementById("mc-min-val").textContent = String(state.modal.minPlayers);
+    return;
+  }
+  if (action === "submit-create-conv" && state.modal?.type === "create-conv") {
+    const club = state.clubs[0];
+    const m = state.modal;
+    const ms = new Date(m.dateValue).getTime();
+    await runAction(async () => {
+      await createConvocatoria(club, m.title, m.location, ms, m.minPlayers);
+      state.modal = null;
+    }, "Convocatoria creada");
+    return;
+  }
+  if (action === "confirm-yes" || action === "confirm-no") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    const yes = action === "confirm-yes";
+    await runAction(
+      () => setMyAttendance(conv, yes),
+      yes ? "¡Asistencia confirmada!" : "Has indicado que no puedes asistir."
+    );
+    return;
+  }
+  if (action === "open-add-sub") {
+    state.modal = { type: "substitute", attId: null, name: "", primaryPos: "MED", secondaryPos: "", overall: 60 };
+    renderModal();
+    return;
+  }
+  if (action === "edit-guest") {
+    const att = state.attendees.find((a) => a.id === btn.dataset.id);
+    if (!att) return;
+    state.modal = {
+      type: "substitute",
+      attId: att.id,
+      name: att.displayName,
+      primaryPos: att.preferredPositions[0] || "MED",
+      secondaryPos: att.preferredPositions[1] || "",
+      overall: calculateOverall(att.stats)
+    };
+    renderModal();
+    return;
+  }
+  if (action === "submit-sub" && state.modal?.type === "substitute") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    const m = state.modal;
+    await runAction(async () => {
+      if (m.attId) {
+        await updateGuestAttendee(conv.id, m.attId, m.name, m.primaryPos, m.secondaryPos, m.overall);
+      } else {
+        await addSubstitute(conv, m.name, m.primaryPos, m.secondaryPos, m.overall);
+      }
+      state.modal = null;
+    }, m.attId ? "Suplente actualizado" : "Suplente añadido al partido");
+    return;
+  }
+  if (action === "remove-attendee") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    const id = btn.dataset.id;
+    await runAction(() => removeAttendee(conv.id, id), "Jugador retirado de la lista");
+    return;
+  }
+  if (action === "generate-teams") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    await runAction(
+      () => handleGenerateTeams(conv),
+      state.balanceByRating ? "¡Equipos equilibrados por media!" : "¡Equipos sorteados por posición!"
+    );
+    return;
+  }
+  if (action === "mark-completed") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    await runAction(() => markCompleted(conv.id), "Partido finalizado");
+    return;
+  }
+  if (action === "share-teams") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    const fmt = (arr) => arr.map((p) => `- ${p.assignedPosition}: ${p.displayName} (${p.overall})`).join("\n");
+    const txt = `⚽ ${conv.title}\n${formatMatchDate(conv.matchDateEpochMs)}\n\n🔵 Equipo Azul:\n${fmt(conv.teamA)}\n\n🟠 Equipo Naranja:\n${fmt(conv.teamB)}`;
+    await copyOrShare(conv.title, txt);
+    return;
+  }
+
+  // MVP
+  if (action === "open-mvp-modal") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    state.modal = { type: "mvp", selectedUid: conv.mvpVotes[state.user.uid] || "" };
+    renderModal();
+    return;
+  }
+  if (action === "mvp-select" && state.modal?.type === "mvp") {
+    state.modal.selectedUid = btn.dataset.uid;
+    renderModal();
+    return;
+  }
+  if (action === "submit-mvp" && state.modal?.type === "mvp") {
+    const conv = getSelectedConv();
+    const uid = state.modal.selectedUid;
+    if (!conv || !uid) return;
+    await runAction(async () => {
+      const closed = await voteMvp(conv, uid);
+      state.modal = null;
+      return closed;
+    }, (closed) => (closed ? "¡Voto enviado! Ya tenemos MVP del día" : "¡Voto de MVP registrado!"));
+    return;
+  }
+  if (action === "force-close-mvp") {
+    const conv = getSelectedConv();
+    if (!conv) return;
+    await runAction(() => finalizeMvpVoting(conv, true), "Votación del MVP cerrada");
+    return;
+  }
+
+  // Admin
+  if (action === "admin-edit-player") {
+    const pl = state.allPlayers.find((x) => x.id === btn.dataset.id);
+    if (!pl) return;
+    state.modal = {
+      type: "admin-edit",
+      targetUid: pl.id,
+      displayName: pl.displayName || "",
+      primaryPos: pl.preferredPositions?.[0] || "MED",
+      secondaryPos: pl.preferredPositions?.[1] || "",
+      stats: { ...sanitizeStats(pl.stats) },
+      statsLocked: pl.statsLocked === true,
+      clearPhoto: false
+    };
+    renderModal();
+    return;
+  }
+  if (action === "submit-admin-edit" && state.modal?.type === "admin-edit") {
+    const m = state.modal;
+    await runAction(async () => {
+      const synced = await adminUpdatePlayer(m.targetUid, m);
+      state.modal = null;
+      return synced;
+    }, (synced) => (synced > 0 ? `Ficha actualizada (sincronizada en ${synced} partido(s))` : "Ficha actualizada"));
+    return;
+  }
+
+  // Consejo del BAR
+  if (action === "open-consejo-fab") {
+    const first = state.consejoCases[0];
+    if (first) {
+      state.manualCaseKey = `${first.clubId}_${first.id}`;
+      render();
+    }
+    return;
+  }
+  if (action === "consejo-dismiss") {
+    const c = getActiveConsejoCase();
+    if (c) state.dismissedCaseKeys.add(`${c.clubId}_${c.id}`);
+    state.manualCaseKey = null;
+    stopConsejoAudio();
+    render();
+    return;
+  }
+  if (action === "consejo-mute") {
+    consejoAudioMuted = !consejoAudioMuted;
+    if (consejoAudio) {
+      consejoAudio.muted = consejoAudioMuted;
+      if (!consejoAudioMuted) consejoAudio.play().catch(() => {});
+    }
+    render();
+    return;
+  }
+  if (action === "consejo-vote-yes" || action === "consejo-vote-no") {
+    const c = getActiveConsejoCase();
+    if (!c) return;
+    const yes = action === "consejo-vote-yes";
+    state.manualCaseKey = `${c.clubId}_${c.id}`;
+    await runAction(
+      () => voteConsejo(c.clubId, c.id, yes),
+      yes ? "Voto registrado: SÍ, se la mantiene" : "Voto registrado: NO, ¡que se la baje!"
+    );
+    return;
+  }
+  if (action === "consejo-close-case") {
+    const c = getActiveConsejoCase();
+    if (!c) return;
+    await runAction(() => closeConsejo(c.clubId, c.id), "El Consejo del BAR ha cerrado el caso");
+    return;
+  }
+});
+
+// Keep MVP countdown fresh
+setInterval(() => {
+  if (state.user && state.profile && state.clubs.length > 0 && state.tab === "partidos" && !getActiveConsejoCase() && !state.modal) {
+    maybeAutoCloseMvp();
+    render();
+  }
+}, 30000);
+
+// ---------- Boot ----------
+
+async function boot() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
+  if (!isFirebaseConfigured()) {
+    state.configMissing = true;
+    state.booting = false;
+    render();
+    return;
+  }
+  app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getFirestore(app);
+  try {
+    await setPersistence(auth, browserLocalPersistence);
+  } catch {}
+  try {
+    await getRedirectResult(auth);
+  } catch (err) {
+    if (err?.code === "auth/unauthorized-domain") {
+      state.authError = `El dominio "${window.location.hostname}" no está autorizado en Firebase.`;
+    } else if (err?.message) {
+      state.authError = err.message;
+    }
+  }
+  onAuthStateChanged(auth, (user) => {
+    state.user = user || null;
+    state.booting = false;
+    if (user) {
+      state.profileLoaded = false;
+      state.clubsLoaded = false;
+      state.convsLoaded = false;
+      subscribeUserData(user);
+    } else {
+      clearSubs();
+      state.profile = null;
+      state.clubs = [];
+      state.convocatorias = [];
+      state.attendees = [];
+      state.consejoCases = [];
+      state.onboardDraft = null;
+      state.profileDraft = null;
+      state.selectedConvId = null;
+      state.isAdmin = false;
+      state.allPlayers = [];
+    }
+    render();
+  });
+}
+
+boot();
