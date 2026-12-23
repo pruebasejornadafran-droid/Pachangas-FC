@@ -86,14 +86,22 @@ let toastTimer = null;
 let consejoAudio = null;
 let consejoAudioMuted = false;
 let consejoAudioCaseKey = null;
+<<<<<<< HEAD
 let autoOpenInFlight = false;
 const attemptedAutoOpenKeys = new Set();
+const syncedOwnRosterSigs = new Map();
+let subscribedMembersClubId = null;
+=======
+let autoOpenInFlight = false;
+const attemptedAutoOpenKeys = new Set();
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 
 const unsubs = {
   profile: null,
   admin: null,
   players: null,
   clubs: null,
+  clubMembers: null,
   convs: null,
   attendees: null,
   consejos: []
@@ -124,10 +132,14 @@ const state = {
   selectedConvId: null,
   attendeesLoaded: false,
   attendees: [],
+  clubMembersLoaded: false,
+  clubMembers: [],
   consejoCases: [],
 
-  tab: "partidos", // partidos | equipos | perfil
+  tab: "partidos", // partidos | equipos | plantilla | perfil
   teamsView: "pitch", // pitch | list
+  plantillaSort: "ovr", // ovr | name | mvp | pos
+  plantillaFilter: "all", // all | pending | confirmed | declined
   balanceByRating: false,
   dismissedCaseKeys: new Set(),
   manualCaseKey: null,
@@ -359,6 +371,24 @@ function computeMvpRanking(clubId = getActiveClub()?.id) {
     .sort((a, b) => b.mvpCount - a.mvpCount || a.displayName.localeCompare(b.displayName, "es"));
 }
 
+<<<<<<< HEAD
+function selectClub(clubId, switchToPartidos = false) {
+  if (!clubId || !state.clubs.some((c) => c.id === clubId)) return;
+  state.selectedClubId = clubId;
+  localStorage.setItem(SELECTED_CLUB_KEY, clubId);
+  subscribeClubMembers(clubId);
+  const nextConvId = pickBestConvIdForClub(clubId);
+  if (nextConvId !== state.selectedConvId) {
+    state.selectedConvId = nextConvId;
+    subscribeAttendees(nextConvId);
+  }
+  if (switchToPartidos) state.tab = "partidos";
+  maybeEnsureScheduledMatch();
+  maybeSyncOwnRosterInActiveClubs();
+  render();
+}
+
+=======
 function selectClub(clubId, switchToPartidos = false) {
   if (!clubId || !state.clubs.some((c) => c.id === clubId)) return;
   state.selectedClubId = clubId;
@@ -373,6 +403,7 @@ function selectClub(clubId, switchToPartidos = false) {
   render();
 }
 
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 function getActiveConsejoCase() {
   if (!state.user || state.clubs.length === 0) return null;
   const uid = state.user.uid;
@@ -464,18 +495,118 @@ async function compressImageToBase64(file) {
 // ---------- Firestore Subscriptions ----------
 
 function clearSubs() {
-  ["profile", "admin", "players", "clubs", "convs", "attendees"].forEach((k) => {
+  ["profile", "admin", "players", "clubs", "clubMembers", "convs", "attendees"].forEach((k) => {
     if (typeof unsubs[k] === "function") {
       try { unsubs[k](); } catch {}
     }
     unsubs[k] = null;
   });
+  subscribedMembersClubId = null;
   unsubs.consejos.forEach((fn) => {
     try { fn(); } catch {}
   });
   unsubs.consejos = [];
 }
 
+<<<<<<< HEAD
+function normalizeClubMember(docSnap) {
+  const d = docSnap.data() || {};
+  return {
+    id: docSnap.id,
+    userId: d.userId || docSnap.id,
+    displayName: d.displayName || "Jugador",
+    preferredPositions: Array.isArray(d.preferredPositions) && d.preferredPositions.length ? d.preferredPositions : ["MED"],
+    stats: sanitizeStats(d.stats),
+    photoUrl: d.photoUrl || "",
+    avatarBase64: d.avatarBase64 || "",
+    statsLocked: d.statsLocked === true
+  };
+}
+
+function subscribeClubMembers(clubId) {
+  if (clubId && clubId === subscribedMembersClubId && unsubs.clubMembers) {
+    return;
+  }
+  if (typeof unsubs.clubMembers === "function") {
+    try { unsubs.clubMembers(); } catch {}
+    unsubs.clubMembers = null;
+  }
+  subscribedMembersClubId = clubId || null;
+  state.clubMembersLoaded = false;
+  state.clubMembers = [];
+  if (!state.user || !clubId) {
+    render();
+    return;
+  }
+  unsubs.clubMembers = onSnapshot(
+    collection(db, "clubs", clubId, "members"),
+    (snap) => {
+      state.clubMembers = snap.docs
+        .map(normalizeClubMember)
+        .sort((a, b) => calculateOverall(b.stats) - calculateOverall(a.stats) || a.displayName.localeCompare(b.displayName, "es"));
+      state.clubMembersLoaded = true;
+      render();
+    },
+    (err) => {
+      console.warn("Error club members:", err);
+      state.clubMembersLoaded = true;
+      render();
+    }
+  );
+}
+
+function buildMemberRosterPayload(uid, source) {
+  const positions = Array.isArray(source.preferredPositions) && source.preferredPositions.length
+    ? source.preferredPositions.slice(0, 2)
+    : ["MED"];
+  return {
+    userId: uid,
+    displayName: String(source.displayName || "Jugador").trim().slice(0, 40),
+    preferredPositions: positions,
+    stats: sanitizeStats(source.stats),
+    photoUrl: String(source.photoUrl || "").trim().slice(0, 500),
+    avatarBase64: String(source.avatarBase64 || "").trim().slice(0, MAX_AVATAR_BASE64),
+    statsLocked: source.statsLocked === true
+  };
+}
+
+async function syncMemberRosterAcrossClubs(uid, clubIds, payload) {
+  for (const clubId of clubIds) {
+    if (!clubId) continue;
+    try {
+      await setDoc(doc(db, "clubs", clubId, "members", uid), {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } catch (err) {
+      console.warn(`syncMemberRoster(${clubId}/${uid}):`, err);
+    }
+  }
+}
+
+async function maybeSyncOwnRosterInActiveClubs() {
+  if (!state.user || !state.profile || !state.clubsLoaded || state.clubs.length === 0) return;
+  const uid = state.user.uid;
+  const payload = buildMemberRosterPayload(uid, state.profile);
+  const sig = JSON.stringify(payload);
+  for (const club of state.clubs) {
+    const key = `${club.id}_${uid}`;
+    if (syncedOwnRosterSigs.get(key) === sig) continue;
+    syncedOwnRosterSigs.set(key, sig);
+    try {
+      await setDoc(doc(db, "clubs", club.id, "members", uid), {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } catch (err) {
+      syncedOwnRosterSigs.delete(key);
+      console.warn("maybeSyncOwnRoster:", err);
+    }
+  }
+}
+
+=======
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 function subscribeAttendees(convId) {
   if (typeof unsubs.attendees === "function") {
     try { unsubs.attendees(); } catch {}
@@ -644,6 +775,7 @@ function subscribeUserData(user) {
         }
       }
       state.profileLoaded = true;
+      maybeSyncOwnRosterInActiveClubs();
       render();
     },
     (err) => {
@@ -666,6 +798,33 @@ function subscribeUserData(user) {
         }))
         .sort((a, b) => (a.name || "").localeCompare(b.name || "", "es"));
       state.clubsLoaded = true;
+<<<<<<< HEAD
+
+      if (state.clubs.length > 0 && !state.clubs.some((c) => c.id === state.selectedClubId)) {
+        state.selectedClubId = state.clubs[0].id;
+        localStorage.setItem(SELECTED_CLUB_KEY, state.selectedClubId);
+      } else if (state.clubs.length === 0) {
+        state.selectedClubId = null;
+        localStorage.removeItem(SELECTED_CLUB_KEY);
+      }
+
+      const activeClub = getActiveClub();
+      if (activeClub) {
+        subscribeClubMembers(activeClub.id);
+      } else {
+        subscribeClubMembers(null);
+      }
+      if (activeClub && state.convsLoaded) {
+        const clubList = getClubConvocatorias(activeClub.id);
+        if (!clubList.some((c) => c.id === state.selectedConvId)) {
+          const nextId = pickBestConvIdForClub(activeClub.id);
+          if (nextId !== state.selectedConvId) {
+            state.selectedConvId = nextId;
+            subscribeAttendees(nextId);
+          }
+        }
+      }
+=======
 
       if (state.clubs.length > 0 && !state.clubs.some((c) => c.id === state.selectedClubId)) {
         state.selectedClubId = state.clubs[0].id;
@@ -686,8 +845,14 @@ function subscribeUserData(user) {
           }
         }
       }
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
       subscribeConsejos();
+<<<<<<< HEAD
       maybeEnsureScheduledMatch();
+      maybeSyncOwnRosterInActiveClubs();
+=======
+      maybeEnsureScheduledMatch();
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
       render();
     },
     (err) => {
@@ -848,15 +1013,39 @@ async function savePlayerProfile(draft) {
     statsWereApplied = true;
   }
 
-  const overall = calculateOverall(cleanStats);
+  // Leer versión autoritativa desde players/{uid} y reflejarla en la plantilla de todas sus peñas
+  const freshSnap = await getDoc(ref);
+  const freshData = freshSnap.exists() ? freshSnap.data() || {} : {};
+  const finalStats = sanitizeStats(freshData.stats || cleanStats);
+  const rosterPayload = buildMemberRosterPayload(uid, {
+    displayName: freshData.displayName || cleanName,
+    preferredPositions: freshData.preferredPositions || positions,
+    stats: finalStats,
+    photoUrl: freshData.photoUrl ?? cleanPhotoUrl,
+    avatarBase64: freshData.avatarBase64 ?? cleanAvatarBase64,
+    statsLocked: freshData.statsLocked === true
+  });
+  const memberClubIds = Array.from(
+    new Set([
+      ...state.clubs.map((c) => c.id),
+      ...(freshData.clubId ? [freshData.clubId] : [])
+    ])
+  );
+  if (memberClubIds.length > 0) {
+    await syncMemberRosterAcrossClubs(uid, memberClubIds, rosterPayload);
+    const sig = JSON.stringify(rosterPayload);
+    memberClubIds.forEach((cid) => syncedOwnRosterSigs.set(`${cid}_${uid}`, sig));
+  }
+
+  const overall = calculateOverall(finalStats);
   if (statsWereApplied && overall >= CONSEJO_THRESHOLD) {
     await summonConsejoDelBarIfNeeded(
       uid,
-      existing.exists() ? existing.data()?.clubId : null,
-      cleanName,
-      cleanPhotoUrl,
-      cleanAvatarBase64,
-      cleanStats,
+      freshData.clubId || null,
+      rosterPayload.displayName,
+      rosterPayload.photoUrl,
+      rosterPayload.avatarBase64,
+      finalStats,
       overall,
       statsChanged
     );
@@ -961,12 +1150,23 @@ async function createClubWithSchedule(draft) {
     updatedAt: serverTimestamp()
   });
   const pRef = doc(db, "players", uid);
-  if ((await getDoc(pRef)).exists()) {
+  const pSnap = await getDoc(pRef);
+  if (pSnap.exists()) {
     await updateDoc(pRef, { clubId: code, updatedAt: serverTimestamp() });
+    const rosterPayload = buildMemberRosterPayload(uid, pSnap.data() || {});
+    await syncMemberRosterAcrossClubs(uid, [code], rosterPayload);
+    syncedOwnRosterSigs.set(`${code}_${uid}`, JSON.stringify(rosterPayload));
   }
+<<<<<<< HEAD
+  state.selectedClubId = code;
+  localStorage.setItem(SELECTED_CLUB_KEY, code);
+  subscribeClubMembers(code);
+  attemptedAutoOpenKeys.clear();
+=======
   state.selectedClubId = code;
   localStorage.setItem(SELECTED_CLUB_KEY, code);
   attemptedAutoOpenKeys.clear();
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
   return code;
 }
 
@@ -1006,8 +1206,12 @@ async function joinClubByCode(rawCode) {
     });
   }
   const pRef = doc(db, "players", uid);
-  if ((await getDoc(pRef)).exists()) {
+  const pSnap = await getDoc(pRef);
+  if (pSnap.exists()) {
     await updateDoc(pRef, { clubId: code, updatedAt: serverTimestamp() });
+    const rosterPayload = buildMemberRosterPayload(uid, pSnap.data() || {});
+    await syncMemberRosterAcrossClubs(uid, [code], rosterPayload);
+    syncedOwnRosterSigs.set(`${code}_${uid}`, JSON.stringify(rosterPayload));
   }
   if (club.latestConvocatoriaId) {
     try {
@@ -1016,11 +1220,42 @@ async function joinClubByCode(rawCode) {
       console.warn("syncMemberToConvocatoria:", e);
     }
   }
+<<<<<<< HEAD
   state.selectedClubId = code;
   localStorage.setItem(SELECTED_CLUB_KEY, code);
+  subscribeClubMembers(code);
+=======
+  state.selectedClubId = code;
+  localStorage.setItem(SELECTED_CLUB_KEY, code);
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
   return club.name || code;
 }
 
+<<<<<<< HEAD
+async function leaveClub(club) {
+  const uid = state.user.uid;
+  if (club.ownerId === uid) {
+    throw new Error("Como creador de la peña no puedes salir de ella.");
+  }
+  try {
+    await deleteDoc(doc(db, "clubs", club.id, "members", uid));
+  } catch (err) {
+    console.warn("leaveClub member doc delete:", err);
+  }
+  syncedOwnRosterSigs.delete(`${club.id}_${uid}`);
+  await updateDoc(doc(db, "clubs", club.id), {
+    memberUids: arrayRemove(uid),
+    updatedAt: serverTimestamp()
+  });
+  if (state.selectedClubId === club.id) {
+    const rest = state.clubs.filter((c) => c.id !== club.id);
+    state.selectedClubId = rest[0]?.id || null;
+    if (state.selectedClubId) localStorage.setItem(SELECTED_CLUB_KEY, state.selectedClubId);
+    else localStorage.removeItem(SELECTED_CLUB_KEY);
+  }
+}
+
+=======
 async function leaveClub(club) {
   const uid = state.user.uid;
   if (club.ownerId === uid) {
@@ -1038,6 +1273,7 @@ async function leaveClub(club) {
   }
 }
 
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 async function syncMemberToConvocatoria(convId, uid) {
   const convRef = doc(db, "convocatorias", convId);
   const snap = await getDoc(convRef);
@@ -1414,6 +1650,21 @@ async function adminUpdatePlayer(targetUid, draft) {
     playerUpdates.avatarBase64 = "";
   }
   await updateDoc(doc(db, "players", targetUid), playerUpdates);
+
+  try {
+    const tSnap = await getDoc(doc(db, "players", targetUid));
+    if (tSnap.exists()) {
+      const rosterPayload = buildMemberRosterPayload(targetUid, tSnap.data() || {});
+      const clubQ = query(collection(db, "clubs"), where("memberUids", "array-contains", targetUid));
+      const clubSnap = await getDocs(clubQ);
+      const clubIds = clubSnap.docs.map((d) => d.id);
+      if (clubIds.length > 0) {
+        await syncMemberRosterAcrossClubs(targetUid, clubIds, rosterPayload);
+      }
+    }
+  } catch (err) {
+    console.warn("adminUpdatePlayer roster sync:", err);
+  }
 
   let synced = 0;
   try {
@@ -1818,7 +2069,11 @@ function renderMvpRankingCard(club) {
                 const isMe = entry.userId === state.user?.uid;
                 return `
                 ${idx > 0 ? `<div class="divider"></div>` : ""}
+<<<<<<< HEAD
+                <div class="row-between player-tap" role="button" tabindex="0" style="padding:4px 2px;" data-action="open-player-card" data-source="roster" data-player-id="${esc(entry.userId)}" data-slot-name="${esc(entry.displayName)}" data-slot-guest="0">
+=======
                 <div class="row-between player-tap" role="button" tabindex="0" style="padding:4px 2px;" data-action="open-player-card" data-player-id="${esc(entry.userId)}" data-slot-name="${esc(entry.displayName)}" data-slot-guest="0">
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
                   <div class="row flex-1" style="gap:8px;min-width:0;">
                     <span class="title-sm">${medal}</span>
                     <span class="truncate" style="font-weight:${idx === 0 || isMe ? "800" : "600"};">${esc(entry.displayName)}${isMe ? " (Tú)" : ""}</span>
@@ -1947,6 +2202,26 @@ function renderPartidosTab() {
       ${renderIosInstallBanner()}
 
       ${
+<<<<<<< HEAD
+        state.clubs.length > 1
+          ? `<div class="chips-row">
+              ${state.clubs
+                .map(
+                  (c) => `<button class="club-pill-btn${c.id === club.id ? " active" : ""}" data-action="select-club" data-club-id="${esc(c.id)}">${esc(c.name)}</button>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      <div class="card card-compact club-switcher-card">
+        <div class="row-between">
+          <div class="col flex-1">
+            <div class="title-md truncate">${esc(club.name)}</div>
+            <div class="row-wrap" style="gap:6px;margin-top:2px;">
+              <span class="code-chip">${esc(club.inviteCode)}</span>
+              <button type="button" class="inline-link-btn" data-action="go-tab" data-tab="plantilla">👥 ${club.memberUids.length} miembros · Ver plantilla</button>
+=======
         state.clubs.length > 1
           ? `<div class="chips-row">
               ${state.clubs
@@ -1965,6 +2240,7 @@ function renderPartidosTab() {
             <div class="row-wrap" style="gap:6px;margin-top:2px;">
               <span class="code-chip">${esc(club.inviteCode)}</span>
               <span class="text-xs">${club.memberUids.length} miembros</span>
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
             </div>
           </div>
           <div class="icon-btn-group">
@@ -2254,6 +2530,205 @@ function renderEquiposTab() {
   `;
 }
 
+function getActiveClubRosterEntries(club) {
+  const conv = getSelectedConv();
+  const isActiveMatch = Boolean(conv && conv.status !== "COMPLETED");
+  const attByUid = new Map();
+  if (isActiveMatch && state.attendeesLoaded) {
+    state.attendees
+      .filter((a) => !a.guest && a.userId)
+      .forEach((a) => attByUid.set(a.userId, a));
+  }
+  const mvpMap = new Map(computeMvpRanking(club?.id).map((r) => [r.userId, r.mvpCount]));
+  const rosterByUid = new Map();
+  state.clubMembers.forEach((m) => rosterByUid.set(m.userId || m.id, m));
+
+  const adminByUid = new Map();
+  if (state.isAdmin) {
+    state.allPlayers.forEach((p) => adminByUid.set(p.id, p));
+  }
+
+  const allUids = Array.from(new Set([...(club?.memberUids || []), ...rosterByUid.keys()]));
+  return allUids.map((uid) => {
+    const m = rosterByUid.get(uid) || null;
+    const att = attByUid.get(uid) || null;
+    const adm = adminByUid.get(uid) || null;
+    const selfP = uid === state.user?.uid ? state.profile : null;
+
+    const src = m || adm || selfP || att;
+    const hasStats = Boolean(src && src.stats);
+    const stats = hasStats ? sanitizeStats(src.stats) : null;
+    const overall = stats ? calculateOverall(stats) : null;
+    const positions = src?.preferredPositions?.length ? src.preferredPositions : [];
+    const matchStatus = isActiveMatch
+      ? att?.attendanceStatus === "CONFIRMED"
+        ? "CONFIRMED"
+        : att?.attendanceStatus === "DECLINED"
+        ? "DECLINED"
+        : "PENDING"
+      : null;
+
+    return {
+      userId: uid,
+      displayName: src?.displayName || "Jugador sin ficha aún",
+      positions,
+      stats,
+      overall,
+      hasProfile: Boolean(src),
+      avatarBase64: src?.avatarBase64 || "",
+      photoUrl: src?.photoUrl || "",
+      statsLocked: Boolean(m?.statsLocked || adm?.statsLocked || selfP?.statsLocked),
+      isOwner: club?.ownerId === uid,
+      isMe: uid === state.user?.uid,
+      mvpCount: mvpMap.get(uid) || 0,
+      matchStatus
+    };
+  });
+}
+
+function renderPlantillaTab() {
+  const club = getActiveClub();
+  if (!club) return "";
+  const conv = getSelectedConv();
+  const isActiveMatch = Boolean(conv && conv.status !== "COMPLETED");
+  const allEntries = getActiveClubRosterEntries(club);
+  const withStats = allEntries.filter((e) => e.overall !== null);
+  const avgClub = withStats.length
+    ? (withStats.reduce((acc, e) => acc + e.overall, 0) / withStats.length).toFixed(1)
+    : "—";
+
+  const confirmedCount = isActiveMatch ? allEntries.filter((e) => e.matchStatus === "CONFIRMED").length : 0;
+  const declinedCount = isActiveMatch ? allEntries.filter((e) => e.matchStatus === "DECLINED").length : 0;
+  const pendingCount = isActiveMatch ? allEntries.filter((e) => e.matchStatus === "PENDING").length : 0;
+  const missingCount = allEntries.filter((e) => !e.hasProfile).length;
+
+  let filtered = allEntries.slice();
+  if (isActiveMatch && state.plantillaFilter !== "all") {
+    const want = state.plantillaFilter.toUpperCase();
+    filtered = filtered.filter((e) => e.matchStatus === want);
+  }
+
+  const posOrder = { POR: 0, DEF: 1, MED: 2, DEL: 3 };
+  if (state.plantillaSort === "name") {
+    filtered.sort((a, b) => a.displayName.localeCompare(b.displayName, "es"));
+  } else if (state.plantillaSort === "mvp") {
+    filtered.sort((a, b) => b.mvpCount - a.mvpCount || (b.overall ?? -1) - (a.overall ?? -1) || a.displayName.localeCompare(b.displayName, "es"));
+  } else if (state.plantillaSort === "pos") {
+    filtered.sort((a, b) => (posOrder[a.positions[0]] ?? 9) - (posOrder[b.positions[0]] ?? 9) || (b.overall ?? -1) - (a.overall ?? -1));
+  } else {
+    filtered.sort((a, b) => (b.overall ?? -1) - (a.overall ?? -1) || b.mvpCount - a.mvpCount || a.displayName.localeCompare(b.displayName, "es"));
+  }
+
+  const statusPill = (st) => {
+    if (st === "CONFIRMED") return `<span class="status-pill confirmed">✓ Juega</span>`;
+    if (st === "DECLINED") return `<span class="status-pill declined">✕ No va</span>`;
+    if (st === "PENDING") return `<span class="status-pill pending">👀 Sin responder</span>`;
+    return "";
+  };
+
+  return `
+    <div class="container">
+      ${
+        state.clubs.length > 1
+          ? `<div class="chips-row">
+              ${state.clubs
+                .map(
+                  (c) => `<button class="club-pill-btn${c.id === club.id ? " active" : ""}" data-action="select-club" data-club-id="${esc(c.id)}">${esc(c.name)}</button>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      <div class="card">
+        <div class="row-between">
+          <div class="col flex-1">
+            <h1 class="title-lg truncate">Plantilla · ${esc(club.name)}</h1>
+            <p class="text-muted">Todos los integrantes y sus medias, hayan votado o no.</p>
+          </div>
+          <button class="btn-icon" data-action="share-club-code" title="Compartir código fijo">📤</button>
+        </div>
+
+        <div class="roster-stats-grid">
+          <div class="roster-stat-box">
+            <div class="roster-stat-val">${allEntries.length}</div>
+            <div class="roster-stat-lbl">Miembros</div>
+          </div>
+          <div class="roster-stat-box">
+            <div class="roster-stat-val">${avgClub}</div>
+            <div class="roster-stat-lbl">Media peña</div>
+          </div>
+          <div class="roster-stat-box">
+            <div class="roster-stat-val">${isActiveMatch ? confirmedCount : "—"}</div>
+            <div class="roster-stat-lbl">Juegan</div>
+          </div>
+          <div class="roster-stat-box">
+            <div class="roster-stat-val" style="${isActiveMatch && pendingCount > 0 ? "color:var(--amber);" : ""}">${isActiveMatch ? pendingCount : "—"}</div>
+            <div class="roster-stat-lbl">Sin responder</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col" style="gap:8px;">
+        <div class="chips-row">
+          <button class="chip${state.plantillaSort === "ovr" ? " active" : ""}" data-action="plantilla-sort" data-sort="ovr">Media ↓</button>
+          <button class="chip${state.plantillaSort === "pos" ? " active" : ""}" data-action="plantilla-sort" data-sort="pos">Posición</button>
+          <button class="chip${state.plantillaSort === "mvp" ? " active" : ""}" data-action="plantilla-sort" data-sort="mvp">MVPs ↓</button>
+          <button class="chip${state.plantillaSort === "name" ? " active" : ""}" data-action="plantilla-sort" data-sort="name">Nombre</button>
+        </div>
+        ${
+          isActiveMatch
+            ? `<div class="chips-row">
+                <button class="chip${state.plantillaFilter === "all" ? " active" : ""}" data-action="plantilla-filter" data-filter="all">Todos (${allEntries.length})</button>
+                <button class="chip${state.plantillaFilter === "pending" ? " active" : ""}" data-action="plantilla-filter" data-filter="pending">Sin responder (${pendingCount})</button>
+                <button class="chip${state.plantillaFilter === "confirmed" ? " active" : ""}" data-action="plantilla-filter" data-filter="confirmed">Juegan (${confirmedCount})</button>
+                <button class="chip${state.plantillaFilter === "declined" ? " active" : ""}" data-action="plantilla-filter" data-filter="declined">No van (${declinedCount})</button>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${
+        !state.clubMembersLoaded && allEntries.every((e) => !e.hasProfile)
+          ? `<div class="sub-surface"><p class="text-muted">Cargando integrantes...</p></div>`
+          : filtered.length === 0
+          ? `<div class="sub-surface"><p class="text-muted">No hay jugadores en este filtro.</p></div>`
+          : `<div class="list-gap">
+              ${filtered
+                .map((e) => `
+                  <div class="card card-compact">
+                    <div class="row player-tap" role="button" tabindex="0" data-action="open-player-card" data-source="roster" data-player-id="${esc(e.userId)}" data-slot-name="${esc(e.displayName)}" data-slot-guest="0">
+                      ${avatarHtml(e.displayName, e.avatarBase64, e.photoUrl, 44, "avatar-reg")}
+                      <div class="col flex-1">
+                        <div class="row-wrap" style="gap:6px;">
+                          <span class="title-sm truncate">${esc(e.displayName)}${e.isMe ? " (Tú)" : ""}${e.isOwner ? " 👑" : ""}</span>
+                          ${e.overall !== null ? `<span class="ovr-badge ${ovrBadgeClass(e.overall)}">${e.overall}</span>` : `<span class="pill-guest">Sin ficha</span>`}
+                          ${e.statsLocked ? `<span class="text-xs" title="Notas fijadas por admin">🔒</span>` : ""}
+                          ${e.mvpCount > 0 ? `<span class="ovr-badge ovr-gold">🏆 ${e.mvpCount}</span>` : ""}
+                        </div>
+                        <div class="row-wrap" style="gap:6px;">
+                          ${e.positions[0] ? posBadgeHtml(e.positions[0]) : `<span class="text-xs">Pendiente de sincronizar</span>`}
+                          ${e.positions[1] ? `<span class="text-xs">2ª: ${esc(e.positions[1])}</span>` : ""}
+                          ${statusPill(e.matchStatus)}
+                        </div>
+                      </div>
+                      <span class="text-muted" style="font-size:18px;">›</span>
+                    </div>
+                  </div>
+                `)
+                .join("")}
+            </div>`
+      }
+
+      ${
+        missingCount > 0
+          ? `<p class="text-xs" style="text-align:center;">Hay ${missingCount} miembro(s) cuya ficha aparecerá automáticamente en cuanto abran la web o en la próxima ejecución de GitHub Actions.</p>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderPerfilTab() {
   const p = state.profile;
   const d = state.profileDraft;
@@ -2286,6 +2761,47 @@ function renderPerfilTab() {
       </div>
 
       <div class="card">
+<<<<<<< HEAD
+        <div class="row-between">
+          <h2 class="title-md">Mis peñas (${state.clubs.length})</h2>
+          <button class="btn btn-sm btn-primary-soft" data-action="open-create-club">+ Crear</button>
+        </div>
+        <p class="text-xs">El código sirve solo para entrar una vez a la peña. Los partidos se abren solos según el horario de cada grupo.</p>
+        ${state.clubs
+          .map((c) => {
+            const isSelected = c.id === activeClub?.id;
+            const isOwner = c.ownerId === state.user.uid;
+            const canEdit = canManageClub(c);
+            return `
+          <div class="sub-surface col" style="gap:8px;${isSelected ? "outline:1.5px solid var(--emerald);" : ""}">
+            <div class="row-between">
+              <div class="col flex-1">
+                <span class="title-sm truncate">${esc(c.name)}${isSelected ? " · Activa" : ""}</span>
+                <span class="text-xs">${esc(formatScheduleSummary(c))}</span>
+                <div class="row-wrap" style="gap:6px;margin-top:2px;">
+                  <span class="code-chip">${esc(c.inviteCode)}</span>
+                  <span class="text-xs">${c.memberUids.length} miembros</span>
+                </div>
+              </div>
+            </div>
+            <div class="club-card-actions">
+              ${!isSelected ? `<button class="btn btn-sm btn-primary" data-action="select-club-go" data-club-id="${esc(c.id)}">Abrir</button>` : ""}
+              <button class="btn btn-sm btn-primary-soft" data-action="open-club-plantilla" data-club-id="${esc(c.id)}">👥 Plantilla</button>
+              <button class="btn btn-sm btn-outline" data-action="copy-code" data-code="${esc(c.inviteCode)}">Copiar código</button>
+              ${canEdit ? `<button class="btn btn-sm btn-outline" data-action="open-schedule-modal" data-club-id="${esc(c.id)}">⚙️ Horario</button>` : ""}
+              ${!isOwner ? `<button class="btn btn-sm btn-danger-outline" data-action="leave-club" data-club-id="${esc(c.id)}" ${state.busy ? "disabled" : ""}>Salir</button>` : ""}
+            </div>
+          </div>`;
+          })
+          .join("")}
+        <div class="row" style="gap:8px;">
+          <input id="profile-join-code" class="input flex-1" placeholder="Unirse (PFC-XXXX o LUNES-XXXX)" style="text-transform:uppercase;height:44px;" />
+          <button class="btn btn-sm btn-primary" style="height:44px;" data-action="profile-join-club" ${state.busy ? "disabled" : ""}>Unirme</button>
+        </div>
+      </div>
+
+      <div class="card">
+=======
         <div class="row-between">
           <h2 class="title-md">Mis peñas (${state.clubs.length})</h2>
           <button class="btn btn-sm btn-primary-soft" data-action="open-create-club">+ Crear</button>
@@ -2324,6 +2840,7 @@ function renderPerfilTab() {
       </div>
 
       <div class="card">
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
         <h2 class="title-md">Editar ficha de jugador</h2>
         <div class="row">
           ${avatarHtml(d.displayName || p.displayName, d.avatarBase64, d.photoUrl, 48)}
@@ -2519,6 +3036,73 @@ function renderConsejoOverlay(activeCase) {
   `;
 }
 
+<<<<<<< HEAD
+// ---------- Modals ----------
+
+function buildPlayerCardModal(btn) {
+  const lookupId = btn.dataset.playerId || "";
+  const preferRoster = btn.dataset.source === "roster";
+  const att = state.attendees.find(
+    (a) => a.id === lookupId || (!a.guest && a.userId && a.userId === lookupId)
+  );
+  const clubMember = state.clubMembers.find(
+    (cm) => cm.userId === lookupId || cm.id === lookupId || (!att?.guest && att?.userId && (cm.userId === att.userId || cm.id === att.userId))
+  );
+  const adminPl = state.isAdmin
+    ? state.allPlayers.find((p) => p.id === lookupId || p.id === att?.userId)
+    : null;
+  const selfProfile = !att?.guest && (lookupId === state.user?.uid || att?.userId === state.user?.uid)
+    ? state.profile
+    : null;
+
+  const isGuest = preferRoster ? false : (att ? att.guest : btn.dataset.slotGuest === "1");
+  const primarySrc = isGuest ? att : (preferRoster ? (clubMember || adminPl || selfProfile || att) : (att || clubMember || adminPl || selfProfile));
+  const fallbackSrc = isGuest ? null : (clubMember || adminPl || selfProfile || att);
+
+  const displayName = primarySrc?.displayName || fallbackSrc?.displayName || btn.dataset.slotName || "Jugador";
+  const positions = primarySrc?.preferredPositions?.length
+    ? primarySrc.preferredPositions
+    : fallbackSrc?.preferredPositions?.length
+    ? fallbackSrc.preferredPositions
+    : [btn.dataset.slotPos || "MED"];
+  const avatarBase64 = primarySrc?.avatarBase64 || fallbackSrc?.avatarBase64 || "";
+  const photoUrl = primarySrc?.photoUrl || fallbackSrc?.photoUrl || "";
+  const stats = primarySrc?.stats
+    ? sanitizeStats(primarySrc.stats)
+    : fallbackSrc?.stats
+    ? sanitizeStats(fallbackSrc.stats)
+    : null;
+  const overall = stats ? calculateOverall(stats) : (btn.dataset.slotOvr ? Number(btn.dataset.slotOvr) : null);
+  const statsLocked = Boolean(clubMember?.statsLocked || adminPl?.statsLocked || selfProfile?.statsLocked);
+  const realUid = isGuest ? "" : (clubMember?.userId || att?.userId || adminPl?.id || selfProfile?.userId || lookupId);
+  const mvpEntry = realUid ? computeMvpRanking().find((r) => r.userId === realUid) : null;
+  const conv = getSelectedConv();
+  const isCompleted = conv?.status === "COMPLETED";
+  const isActiveMatch = Boolean(conv && !isCompleted);
+  const matchStatus = (!isGuest && isActiveMatch && getActiveClub()?.memberUids?.includes(realUid))
+    ? (att?.attendanceStatus === "CONFIRMED" ? "CONFIRMED" : att?.attendanceStatus === "DECLINED" ? "DECLINED" : "PENDING")
+    : null;
+
+  return {
+    type: "player-card",
+    attId: att?.id || "",
+    adminTargetUid: !isGuest && state.isAdmin && (adminPl || realUid) ? (adminPl?.id || realUid) : "",
+    displayName,
+    positions,
+    avatarBase64,
+    photoUrl,
+    stats,
+    overall,
+    isGuest,
+    canEditGuest: Boolean(isGuest && att && !isCompleted),
+    statsLocked,
+    mvpCount: mvpEntry ? mvpEntry.mvpCount : 0,
+    isMe: !isGuest && realUid === state.user?.uid,
+    matchStatus
+  };
+}
+
+=======
 // ---------- Modals ----------
 
 function buildPlayerCardModal(btn) {
@@ -2576,6 +3160,7 @@ function buildPlayerCardModal(btn) {
   };
 }
 
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 function renderModal() {
   const m = state.modal;
   if (!m) {
@@ -2589,6 +3174,64 @@ function renderModal() {
     $modalRoot.innerHTML = `
       <div class="modal-backdrop" data-action="modal-backdrop">
         <div class="modal-sheet">
+<<<<<<< HEAD
+          <div class="player-card-header">
+            ${avatarHtml(m.displayName, m.avatarBase64, m.photoUrl, 66, m.isGuest ? "avatar-guest" : "avatar-reg")}
+            <div class="col flex-1">
+              <div class="row-wrap" style="gap:6px;">
+                <h2 class="title-lg truncate">${esc(m.displayName)}${m.isMe ? " (Tú)" : ""}</h2>
+                ${m.overall !== null ? `<span class="ovr-badge ${ovrBadgeClass(m.overall)}">${m.overall}</span>` : `<span class="pill-guest">Sin ficha</span>`}
+              </div>
+              <div class="row-wrap" style="gap:6px;">
+                ${posBadgeHtml(m.positions[0])}
+                ${m.positions[1] ? `<span class="text-xs">2ª: ${esc(m.positions[1])}</span>` : ""}
+                ${m.isGuest ? `<span class="pill-guest">Suplente</span>` : ""}
+                ${m.matchStatus === "CONFIRMED" ? `<span class="status-pill confirmed">✓ Juega</span>` : m.matchStatus === "DECLINED" ? `<span class="status-pill declined">✕ No va</span>` : m.matchStatus === "PENDING" ? `<span class="status-pill pending">👀 Sin responder</span>` : ""}
+                ${m.statsLocked ? `<span class="pill-lock">🔒 Notas fijadas</span>` : ""}
+                ${m.mvpCount > 0 ? `<span class="ovr-badge ovr-gold">🏆 ${m.mvpCount}</span>` : ""}
+              </div>
+            </div>
+          </div>
+
+          ${
+            m.stats
+              ? `<div class="stat-bars">
+                  ${STAT_META.map(([k, short, label]) => {
+                    const v = m.stats[k];
+                    return `
+                    <div class="stat-bar-row">
+                      <span class="stat-bar-label" title="${label}">${short}</span>
+                      <div class="stat-bar-track"><div class="stat-bar-fill ${statBarClass(v)}" style="width:${Math.max(4, v)}%"></div></div>
+                      <span class="stat-bar-val">${v}</span>
+                    </div>`;
+                  }).join("")}
+                </div>`
+              : m.overall !== null
+              ? `<div class="sub-surface"><p class="text-muted">Media registrada en este partido: <strong>${m.overall}</strong>. El desglose de atributos no está disponible todavía para este jugador.</p></div>`
+              : `<div class="sub-surface"><p class="text-muted">Este miembro aún no ha sincronizado su ficha en la plantilla. Aparecerá en cuanto abra la web o tras la próxima pasada de GitHub Actions.</p></div>`
+          }
+
+          <div class="btn-pair-equal">
+            ${
+              m.adminTargetUid
+                ? `<button class="btn btn-primary-soft" data-action="admin-edit-player" data-id="${esc(m.adminTargetUid)}">✏️ Editar (Admin)</button>`
+                : m.canEditGuest
+                ? `<button class="btn btn-primary-soft" data-action="edit-guest" data-id="${esc(m.attId)}">✏️ Editar suplente</button>`
+                : `<button class="btn btn-outline" style="visibility:hidden;" aria-hidden="true">.</button>`
+            }
+            <button class="btn btn-outline" data-action="close-modal">Cerrar</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (m.type === "club-schedule" || m.type === "create-club") {
+    const isCreate = m.type === "create-club";
+    $modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal-sheet">
+          <h2 class="title-lg">${isCreate ? "Nueva peña" : "Horario semanal de la peña"}</h2>
+          <p class="text-muted">${isCreate ? "Generaremos un código permanente para que tus colegas entren una sola vez." : "Cambia cuándo se juega y cuántas horas antes se abre solo el partido."}</p>
+=======
           <div class="player-card-header">
             ${avatarHtml(m.displayName, m.avatarBase64, m.photoUrl, 66, m.isGuest ? "avatar-guest" : "avatar-reg")}
             <div class="col flex-1">
@@ -2642,6 +3285,7 @@ function renderModal() {
         <div class="modal-sheet">
           <h2 class="title-lg">${isCreate ? "Nueva peña" : "Horario semanal de la peña"}</h2>
           <p class="text-muted">${isCreate ? "Generaremos un código permanente para que tus colegas entren una sola vez." : "Cambia cuándo se juega y cuántas horas antes se abre solo el partido."}</p>
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
           <div class="field">
             <label for="sched-name">Nombre de la peña</label>
             <input id="sched-name" class="input" maxlength="50" placeholder="Ej. Pachangas de los Jueves" value="${esc(m.name)}" />
@@ -2830,6 +3474,8 @@ function render() {
   const content =
     state.tab === "equipos"
       ? renderEquiposTab()
+      : state.tab === "plantilla"
+      ? renderPlantillaTab()
       : state.tab === "perfil"
       ? renderPerfilTab()
       : renderPartidosTab();
@@ -2849,8 +3495,12 @@ function render() {
         <span>Partidos</span>
       </button>
       <button class="nav-item${state.tab === "equipos" ? " active" : ""}" data-action="go-tab" data-tab="equipos">
-        <span class="nav-icon-pill">👥</span>
+        <span class="nav-icon-pill">🏟️</span>
         <span>Equipos</span>
+      </button>
+      <button class="nav-item${state.tab === "plantilla" ? " active" : ""}" data-action="go-tab" data-tab="plantilla">
+        <span class="nav-icon-pill">👥</span>
+        <span>Plantilla</span>
       </button>
       <button class="nav-item${state.tab === "perfil" ? " active" : ""}" data-action="go-tab" data-tab="perfil">
         <span class="nav-icon-pill">👤</span>
@@ -3026,6 +3676,23 @@ document.addEventListener("click", async (e) => {
   }
   if (action === "teams-view") {
     state.teamsView = btn.dataset.view;
+    render();
+    return;
+  }
+  if (action === "plantilla-sort") {
+    state.plantillaSort = btn.dataset.sort || "ovr";
+    render();
+    return;
+  }
+  if (action === "plantilla-filter") {
+    state.plantillaFilter = btn.dataset.filter || "all";
+    render();
+    return;
+  }
+  if (action === "open-club-plantilla") {
+    selectClub(btn.dataset.clubId, false);
+    state.tab = "plantilla";
+    window.scrollTo({ top: 0, behavior: "instant" });
     render();
     return;
   }
@@ -3491,6 +4158,9 @@ async function boot() {
       state.clubs = [];
       state.convocatorias = [];
       state.attendees = [];
+      state.clubMembers = [];
+      state.clubMembersLoaded = false;
+      syncedOwnRosterSigs.clear();
       state.consejoCases = [];
       state.onboardDraft = null;
       state.profileDraft = null;

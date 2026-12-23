@@ -202,6 +202,101 @@ async function sendPushToUsers(uids, { title, body, type }) {
   return sent;
 }
 
+<<<<<<< HEAD
+
+function sanitizeStatsForRoster(raw) {
+  const s = raw || {};
+  const clamp = (v) => {
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n)) return 60;
+    return Math.min(99, Math.max(1, n));
+  };
+  return {
+    ritmo: clamp(s.ritmo),
+    tiro: clamp(s.tiro),
+    pase: clamp(s.pase),
+    regate: clamp(s.regate),
+    defensa: clamp(s.defensa),
+    fisico: clamp(s.fisico)
+  };
+}
+
+function sameRosterData(a, b) {
+  if (!a) return false;
+  if (a.userId !== b.userId) return false;
+  if (a.displayName !== b.displayName) return false;
+  if (Boolean(a.statsLocked) !== Boolean(b.statsLocked)) return false;
+  if (String(a.photoUrl || "") !== String(b.photoUrl || "")) return false;
+  if (String(a.avatarBase64 || "") !== String(b.avatarBase64 || "")) return false;
+  const pA = Array.isArray(a.preferredPositions) ? a.preferredPositions : [];
+  const pB = Array.isArray(b.preferredPositions) ? b.preferredPositions : [];
+  if (pA.length !== pB.length || pA.some((v, i) => v !== pB[i])) return false;
+  const sA = a.stats || {};
+  const sB = b.stats || {};
+  return ["ritmo", "tiro", "pase", "regate", "defensa", "fisico"].every(
+    (k) => Number(sA[k]) === Number(sB[k])
+  );
+}
+
+// 0. Sincroniza la plantilla pública interna clubs/{clubId}/members/{uid} desde players/{uid}
+async function syncClubMembersRoster() {
+=======
+// 1. Crea partidos semanales recurrentes y sincroniza nuevos miembros en partidos activos
+async function processClubsScheduleAndSync() {
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
+  const clubsSnap = await db.collection("clubs").get();
+<<<<<<< HEAD
+  const playerCache = new Map();
+  let updatedCount = 0;
+
+  for (const clubDoc of clubsSnap.docs) {
+    const club = clubDoc.data() || {};
+    const members = Array.from(new Set((Array.isArray(club.memberUids) ? club.memberUids : []).filter(Boolean)));
+    const memberSet = new Set(members);
+
+    const existingSnap = await clubDoc.ref.collection("members").get();
+    const existingByUid = new Map();
+    for (const d of existingSnap.docs) {
+      if (!memberSet.has(d.id)) {
+        await d.ref.delete().catch(() => {});
+        continue;
+      }
+      existingByUid.set(d.id, d.data() || {});
+    }
+
+    for (const uid of members) {
+      if (!playerCache.has(uid)) {
+        const pSnap = await db.collection("players").doc(uid).get();
+        playerCache.set(uid, pSnap.exists ? (pSnap.data() || {}) : null);
+      }
+      const p = playerCache.get(uid);
+      if (!p || !p.displayName) continue;
+
+      const desired = {
+        userId: uid,
+        displayName: String(p.displayName).trim().slice(0, 40),
+        preferredPositions:
+          Array.isArray(p.preferredPositions) && p.preferredPositions.length
+            ? p.preferredPositions.slice(0, 2)
+            : ["MED"],
+        stats: sanitizeStatsForRoster(p.stats),
+        photoUrl: String(p.photoUrl || "").trim().slice(0, 500),
+        avatarBase64: String(p.avatarBase64 || "").trim().slice(0, 60000),
+        statsLocked: p.statsLocked === true
+      };
+
+      if (!sameRosterData(existingByUid.get(uid), desired)) {
+        await clubDoc.ref.collection("members").doc(uid).set({
+          ...desired,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        updatedCount++;
+      }
+    }
+  }
+  return updatedCount;
+}
+
 // 1. Crea partidos semanales recurrentes y sincroniza nuevos miembros en partidos activos
 async function processClubsScheduleAndSync() {
   const clubsSnap = await db.collection("clubs").get();
@@ -295,6 +390,98 @@ async function processClubsScheduleAndSync() {
 // 2. Avisos del Consejo del BAR
 async function processConsejoDelBar() {
   const clubsSnap = await db.collection("clubs").get();
+=======
+  let createdCount = 0;
+  let syncedConvs = 0;
+
+  for (const clubDoc of clubsSnap.docs) {
+    const club = clubDoc.data() || {};
+    const members = Array.from(new Set((Array.isArray(club.memberUids) ? club.memberUids : []).filter(Boolean)));
+    if (members.length === 0) continue;
+
+    // 1a. Sincroniza miembros recién llegados a convocatorias activas de la peña
+    const activeConvsSnap = await db
+      .collection("convocatorias")
+      .where("clubId", "==", clubDoc.id)
+      .get();
+
+    for (const cDoc of activeConvsSnap.docs) {
+      const c = cDoc.data() || {};
+      if (c.status === "COMPLETED") continue;
+      const cMembers = Array.isArray(c.memberUids) ? c.memberUids : [];
+      const missing = members.filter((uid) => !cMembers.includes(uid));
+      if (missing.length > 0) {
+        const merged = Array.from(new Set([...cMembers, ...members]));
+        await cDoc.ref.update({
+          memberUids: merged,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        const attSnap = await cDoc.ref.collection("attendees").get();
+        for (const aDoc of attSnap.docs) {
+          const aMembers = Array.isArray(aDoc.data()?.memberUids) ? aDoc.data().memberUids : [];
+          if (missing.some((uid) => !aMembers.includes(uid))) {
+            await aDoc.ref.update({
+              memberUids: Array.from(new Set([...aMembers, ...members])),
+              updatedAt: FieldValue.serverTimestamp()
+            });
+          }
+        }
+        syncedConvs++;
+      }
+    }
+
+    // 1b. Si la peña tiene horario recurrente activo, abre el partido X horas antes (por defecto 48 h)
+    if (club.scheduleEnabled !== true) continue;
+
+    const autoOpenHours = Math.min(168, Math.max(6, Number(club.autoOpenHoursBefore) || 48));
+    const dayOfWeek = Math.min(7, Math.max(1, Number(club.scheduleDayOfWeek) || 1));
+    const { epochMs, dateKey } = getNextScheduledMatch({
+      dayOfWeek,
+      hour: club.scheduleHour,
+      minute: club.scheduleMinute
+    });
+
+    if (epochMs <= now || epochMs - now > autoOpenHours * HOUR_MS) continue;
+
+    const convId = `${clubDoc.id}_${dateKey}`;
+    const convRef = db.collection("convocatorias").doc(convId);
+    const defaultTitle =
+      String(club.defaultTitle || "").trim() ||
+      `Partido de los ${WEEKDAY_PLURAL[dayOfWeek] || "Lunes"}`;
+
+    const created = await db.runTransaction(async (tx) => {
+      const existing = await tx.get(convRef);
+      if (existing.exists) return false;
+      tx.set(convRef, {
+        clubId: clubDoc.id,
+        ownerId: club.ownerId || members[0],
+        memberUids: members,
+        title: defaultTitle.slice(0, 80),
+        location: String(club.defaultLocation || "").trim().slice(0, 80),
+        matchDateEpochMs: epochMs,
+        minPlayers: Math.min(30, Math.max(2, Number(club.defaultMinPlayers) || 14)),
+        status: "OPEN",
+        attendeeIds: [],
+        autoGenerated: true,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      tx.update(clubDoc.ref, {
+        latestConvocatoriaId: convId,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      return true;
+    });
+
+    if (created) createdCount++;
+  }
+  return { createdCount, syncedConvs };
+}
+
+// 2. Avisos del Consejo del BAR
+async function processConsejoDelBar() {
+  const clubsSnap = await db.collection("clubs").get();
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
   let sentCount = 0;
 
   for (const clubDoc of clubsSnap.docs) {
@@ -426,9 +613,23 @@ async function processConvocatorias() {
   return sentCount;
 }
 
+<<<<<<< HEAD
+const rosterSynced = await syncClubMembersRoster();
 const { createdCount, syncedConvs } = await processClubsScheduleAndSync();
 const consejoSent = await processConsejoDelBar();
+=======
+const { createdCount, syncedConvs } = await processClubsScheduleAndSync();
+const consejoSent = await processConsejoDelBar();
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 const convSent = await processConvocatorias();
+<<<<<<< HEAD
+console.log(
+  `Plantillas sincronizadas: ${rosterSynced}, Auto-partidos: ${createdCount}, Convs sincronizadas: ${syncedConvs}, Push -> Consejo: ${consejoSent}, Partidos/MVP: ${convSent}`
+);
+
+=======
 console.log(
   `Auto-partidos: ${createdCount}, Convs sincronizadas: ${syncedConvs}, Push -> Consejo: ${consejoSent}, Partidos/MVP: ${convSent}`
 );
+
+>>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
