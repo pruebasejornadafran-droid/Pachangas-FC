@@ -4,6 +4,7 @@ import { getMessaging } from "firebase-admin/messaging";
 
 const rawCreds = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 const rawUrl = (process.env.PWA_URL || "").trim();
+const forceMaintenance = process.env.FORCE_MAINTENANCE === "true";
 
 if (!rawCreds) {
   console.error("Falta el secreto FIREBASE_SERVICE_ACCOUNT_JSON.");
@@ -36,6 +37,8 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const MVP_OPEN_DELAY_MS = HOUR_MS;
 const MVP_CLOSE_DELAY_MS = 2 * HOUR_MS;
+const ACTIVE_LOOKBACK_DAYS = 14; // Solo revisa partidos recientes o futuros (ahorra lecturas)
+const RETENTION_DAYS = 365; // Retención móvil de 1 año (borra partidos antiguos y subcolecciones)
 const TIMEZONE = "Europe/Madrid";
 const WEEKDAY_MAP = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
 const WEEKDAY_PLURAL = {
@@ -47,6 +50,10 @@ const WEEKDAY_PLURAL = {
   6: "Sábados",
   7: "Domingos"
 };
+const GK_KEYS = ["estirada", "paradas", "saque", "reflejos", "velocidad", "posicionamiento"];
+const NERF_NONE_VALUE = "__NONE__";
+const NERF_MIN_VOTES = 2;
+const DEFAULT_NERF_PENALTY = 2;
 const now = Date.now();
 
 function pad2(n) {
@@ -75,7 +82,8 @@ function getMadridParts(epochMs) {
     day: Number(map.day),
     weekday: WEEKDAY_MAP[map.weekday] || 1,
     hour,
-    minute: Number(map.minute)
+    minute: Number(map.minute),
+    dateKey: `${map.year}-${map.month}-${map.day}`
   };
 }
 
@@ -123,10 +131,6 @@ function extractStringMap(raw) {
   }
   return out;
 }
-
-const NERF_NONE_VALUE = "__NONE__";
-const NERF_MIN_VOTES = 2;
-const DEFAULT_NERF_PENALTY = 2;
 
 function computeNerfOutcome(votes, nameLookup) {
   const counts = {};
@@ -236,7 +240,6 @@ async function sendPushToUsers(uids, { title, body, type }) {
   return sent;
 }
 
-
 function sanitizeStatsForRoster(raw) {
   const s = raw || {};
   const clamp = (v) => {
@@ -253,8 +256,6 @@ function sanitizeStatsForRoster(raw) {
     fisico: clamp(s.fisico)
   };
 }
-
-const GK_KEYS = ["estirada", "paradas", "saque", "reflejos", "velocidad", "posicionamiento"];
 
 function hasGkStatsForRoster(raw) {
   return Boolean(raw && typeof raw === "object" && GK_KEYS.every((k) => Number.isFinite(Number(raw[k]))));
@@ -302,9 +303,8 @@ function sameRosterData(a, b) {
   return true;
 }
 
-// 0. Sincroniza la plantilla pública interna clubs/{clubId}/members/{uid} desde players/{uid}
-async function syncClubMembersRoster() {
-  const clubsSnap = await db.collection("clubs").get();
+// Mantenimiento diario 1: sincroniza fichas de plantilla clubs/{clubId}/members/{uid}
+async function syncClubMembersRoster(clubsSnap) {
   const playerCache = new Map();
   let updatedCount = 0;
 
@@ -359,50 +359,88 @@ async function syncClubMembersRoster() {
   return updatedCount;
 }
 
-// 1. Crea partidos semanales recurrentes y sincroniza nuevos miembros en partidos activos
-async function processClubsScheduleAndSync() {
-  const clubsSnap = await db.collection("clubs").get();
-  let createdCount = 0;
-  let syncedConvs = 0;
+// Mantenimiento diario 2: borra convocatorias y casos cerrados con más de RETENTION_DAYS (365 días)
+async function deleteSubcollectionInBatches(parentRef, subName) {
+  let deleted = 0;
+  while (true) {
+    const snap = await parentRef.collection(subName).limit(400).get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    snap.docs.forEach((docSnap) => batch.delete(docSnap.ref));
+    await batch.commit();
+    deleted += snap.size;
+  }
+  return deleted;
+}
 
+async function cleanupOldData(clubsSnap) {
+  const cutoffMs = now - RETENTION_DAYS * DAY_MS;
+  const hardCutoffMs = now - (RETENTION_DAYS + 30) * DAY_MS;
+  const deletedConvIds = new Set();
+  let deletedConvs = 0;
+  let deletedAttendees = 0;
+  let deletedConsejos = 0;
+
+  const oldConvsSnap = await db
+    .collection("convocatorias")
+    .where("matchDateEpochMs", ">", 0)
+    .where("matchDateEpochMs", "<", cutoffMs)
+    .limit(50)
+    .get();
+
+  for (const convDoc of oldConvsSnap.docs) {
+    const data = convDoc.data() || {};
+    const matchMs = Number(data.matchDateEpochMs) || 0;
+    // Solo borra partidos cerrados, o abandonados hace más de 395 días
+    if (data.status !== "COMPLETED" && matchMs >= hardCutoffMs) continue;
+    deletedAttendees += await deleteSubcollectionInBatches(convDoc.ref, "attendees");
+    await convDoc.ref.delete();
+    deletedConvIds.add(convDoc.id);
+    deletedConvs++;
+  }
+
+  // Si alguna peña apuntaba a un partido ya borrado, limpia latestConvocatoriaId
+  if (deletedConvIds.size > 0) {
+    for (const clubDoc of clubsSnap.docs) {
+      const latestId = clubDoc.data()?.latestConvocatoriaId;
+      if (latestId && deletedConvIds.has(latestId)) {
+        await clubDoc.ref.update({
+          latestConvocatoriaId: FieldValue.delete(),
+          updatedAt: FieldValue.serverTimestamp()
+        }).catch(() => {});
+      }
+    }
+  }
+
+  // Limpia casos antiguos ya cerrados del Consejo del BAR
+  for (const clubDoc of clubsSnap.docs) {
+    const doneSnap = await clubDoc.ref
+      .collection("consejo_del_bar")
+      .where("status", "==", "COMPLETED")
+      .get();
+    if (doneSnap.empty) continue;
+    const toDelete = doneSnap.docs.filter((d) => {
+      const createdMs = d.data()?.createdAt?.toMillis ? d.data().createdAt.toMillis() : 0;
+      return createdMs > 0 && createdMs < cutoffMs;
+    });
+    for (let i = 0; i < toDelete.length; i += 400) {
+      const batch = db.batch();
+      toDelete.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      deletedConsejos += Math.min(400, toDelete.length - i);
+    }
+  }
+
+  return { deletedConvs, deletedAttendees, deletedConsejos };
+}
+
+// 1. Crea partidos semanales recurrentes (usa la lectura única de clubsSnap)
+async function processClubsSchedules(clubsSnap) {
+  let createdCount = 0;
   for (const clubDoc of clubsSnap.docs) {
     const club = clubDoc.data() || {};
     const members = Array.from(new Set((Array.isArray(club.memberUids) ? club.memberUids : []).filter(Boolean)));
-    if (members.length === 0) continue;
-
-    // 1a. Sincroniza miembros recién llegados a convocatorias activas de la peña
-    const activeConvsSnap = await db
-      .collection("convocatorias")
-      .where("clubId", "==", clubDoc.id)
-      .get();
-
-    for (const cDoc of activeConvsSnap.docs) {
-      const c = cDoc.data() || {};
-      if (c.status === "COMPLETED") continue;
-      const cMembers = Array.isArray(c.memberUids) ? c.memberUids : [];
-      const missing = members.filter((uid) => !cMembers.includes(uid));
-      if (missing.length > 0) {
-        const merged = Array.from(new Set([...cMembers, ...members]));
-        await cDoc.ref.update({
-          memberUids: merged,
-          updatedAt: FieldValue.serverTimestamp()
-        });
-        const attSnap = await cDoc.ref.collection("attendees").get();
-        for (const aDoc of attSnap.docs) {
-          const aMembers = Array.isArray(aDoc.data()?.memberUids) ? aDoc.data().memberUids : [];
-          if (missing.some((uid) => !aMembers.includes(uid))) {
-            await aDoc.ref.update({
-              memberUids: Array.from(new Set([...aMembers, ...members])),
-              updatedAt: FieldValue.serverTimestamp()
-            });
-          }
-        }
-        syncedConvs++;
-      }
-    }
-
-    // 1b. Si la peña tiene horario recurrente activo, abre el partido X horas antes (por defecto 48 h)
-    if (club.scheduleEnabled !== true) continue;
+    if (members.length === 0 || club.scheduleEnabled !== true) continue;
 
     const autoOpenHours = Math.min(168, Math.max(6, Number(club.autoOpenHoursBefore) || 48));
     const dayOfWeek = Math.min(7, Math.max(1, Number(club.scheduleDayOfWeek) || 1));
@@ -446,14 +484,12 @@ async function processClubsScheduleAndSync() {
 
     if (created) createdCount++;
   }
-  return { createdCount, syncedConvs };
+  return createdCount;
 }
 
 // 2. Avisos del Consejo del BAR
-async function processConsejoDelBar() {
-  const clubsSnap = await db.collection("clubs").get();
+async function processConsejoDelBar(clubsSnap) {
   let sentCount = 0;
-
   for (const clubDoc of clubsSnap.docs) {
     const club = clubDoc.data() || {};
     const clubLabel = club.name || "tu peña";
@@ -482,25 +518,53 @@ async function processConsejoDelBar() {
   return sentCount;
 }
 
-// 3. Avisos de convocatorias, MVP (+1h), bajada de media opcional, cierre (+2h) y ganador
-async function processConvocatorias() {
-  const clubsSnap = await db.collection("clubs").get();
-  const clubById = new Map();
-  for (const cd of clubsSnap.docs) clubById.set(cd.id, cd.data() || {});
+// 3. Solo revisa convocatorias recientes/futuras (últimos 14 días en adelante)
+async function processRecentConvocatorias(clubById) {
+  const lookbackMs = now - ACTIVE_LOOKBACK_DAYS * DAY_MS;
+  const convSnap = await db
+    .collection("convocatorias")
+    .where("matchDateEpochMs", ">=", lookbackMs)
+    .get();
 
-  const convSnap = await db.collection("convocatorias").get();
   let sentCount = 0;
+  let syncedConvs = 0;
   let nerfAppliedCount = 0;
 
   for (const convDoc of convSnap.docs) {
     let conv = convDoc.data() || {};
     const club = clubById.get(conv.clubId) || {};
+    const clubMembers = Array.from(new Set((Array.isArray(club.memberUids) ? club.memberUids : []).filter(Boolean)));
     const nerfEnabled = club.nerfVotingEnabled === true;
     const clubNerfPts = Math.min(5, Math.max(1, Math.round(Number(club.nerfPenaltyPoints) || DEFAULT_NERF_PENALTY)));
-    const members = Array.isArray(conv.memberUids) ? conv.memberUids : [];
+    let members = Array.isArray(conv.memberUids) ? conv.memberUids : [];
     const startMs = Number(conv.matchDateEpochMs) || 0;
     const title = conv.title || "Partido de la peña";
 
+    // 3a. Sincroniza miembros recién llegados a convocatorias no finalizadas
+    if (conv.status !== "COMPLETED" && clubMembers.length > 0) {
+      const missing = clubMembers.filter((uid) => !members.includes(uid));
+      if (missing.length > 0) {
+        const merged = Array.from(new Set([...members, ...clubMembers]));
+        await convDoc.ref.update({
+          memberUids: merged,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        const attSnap = await convDoc.ref.collection("attendees").get();
+        for (const aDoc of attSnap.docs) {
+          const aMembers = Array.isArray(aDoc.data()?.memberUids) ? aDoc.data().memberUids : [];
+          if (missing.some((uid) => !aMembers.includes(uid))) {
+            await aDoc.ref.update({
+              memberUids: Array.from(new Set([...aMembers, ...clubMembers])),
+              updatedAt: FieldValue.serverTimestamp()
+            });
+          }
+        }
+        members = merged;
+        syncedConvs++;
+      }
+    }
+
+    // 3b. Aviso de nueva convocatoria abierta
     if (conv.status === "OPEN" && conv.pushConvocatoriaSent !== true) {
       if (startMs > now - DAY_MS) {
         sentCount += await sendPushToUsers(members, {
@@ -514,9 +578,8 @@ async function processConvocatorias() {
 
     if (startMs <= 0) continue;
 
-    const needsMvpCheck =
-      !conv.mvpVotingClosed && now >= startMs + MVP_OPEN_DELAY_MS;
-    if (needsMvpCheck) {
+    // 3c. Recordatorio de goles + votación MVP (+1h) y cierre (+2h)
+    if (!conv.mvpVotingClosed && now >= startMs + MVP_OPEN_DELAY_MS) {
       const attSnap = await convDoc.ref.collection("attendees").get();
       const eligible = attSnap.docs
         .map((d) => d.data() || {})
@@ -532,8 +595,8 @@ async function processConvocatorias() {
         const pendingVoters = eligibleIds.filter((uid) => !votes[uid]);
         if (pendingVoters.length > 0) {
           sentCount += await sendPushToUsers(pendingVoters, {
-            title: "🏆 ¡Hora de votar al MVP!",
-            body: `${title} · Elige al mejor del partido (tienes 1 hora).`,
+            title: "⚽🏆 ¡Apunta tus goles y vota al MVP!",
+            body: `${title} · Registra tus goles y elige al mejor del partido (tienes 1 hora).`,
             type: "mvp_vote"
           });
         }
@@ -588,7 +651,7 @@ async function processConvocatorias() {
       await convDoc.ref.update({ pushMvpWinnerSent: true });
     }
 
-    // 3b. Votación opcional para bajar media (solo si el admin la activó en la peña)
+    // 3d. Votación opcional para bajar media (solo si el admin la activó en la peña)
     if (nerfEnabled && !conv.nerfVotingClosed && now >= startMs + MVP_OPEN_DELAY_MS) {
       const attSnap = await convDoc.ref.collection("attendees").get();
       const eligible = attSnap.docs
@@ -646,7 +709,7 @@ async function processConvocatorias() {
       }
     }
 
-    // 3c. Aplicar bajada de media de forma atómica (nunca se aplica dos veces)
+    // 3e. Aplicar bajada de media de forma atómica (nunca se aplica dos veces)
     if (conv.nerfVotingClosed === true && conv.nerfPenaltyApplied !== true) {
       const applied = await db.runTransaction(async (tx) => {
         const freshConv = await tx.get(convDoc.ref);
@@ -698,7 +761,18 @@ async function processConvocatorias() {
 
       if (applied) {
         nerfAppliedCount++;
-        // Sincronizar también convocatorias activas del jugador afectado
+        // Sincronizar también en las plantillas de todas sus peñas y convocatorias activas
+        for (const cDoc of clubById.entries()) {
+          const [cid, cData] = cDoc;
+          if (!Array.isArray(cData.memberUids) || !cData.memberUids.includes(applied.targetUid)) continue;
+          const mRef = db.collection("clubs").doc(cid).collection("members").doc(applied.targetUid);
+          const mSnap = await mRef.get();
+          if (mSnap.exists) {
+            const mu = { stats: applied.newStats, updatedAt: FieldValue.serverTimestamp() };
+            if (applied.newGkStats) mu.gkStats = applied.newGkStats;
+            await mRef.update(mu);
+          }
+        }
         try {
           const activeSnap = await db
             .collection("convocatorias")
@@ -728,13 +802,45 @@ async function processConvocatorias() {
       }
     }
   }
-  return { sentCount, nerfAppliedCount };
+  return { sentCount, syncedConvs, nerfAppliedCount };
 }
 
-const { createdCount, syncedConvs } = await processClubsScheduleAndSync();
-const consejoSent = await processConsejoDelBar();
-const { sentCount: convSent, nerfAppliedCount } = await processConvocatorias();
-const rosterSynced = await syncClubMembersRoster();
+// ---------- Ejecución optimizada (1 sola lectura de clubs por pasada) ----------
+const clubsSnap = await db.collection("clubs").get();
+const clubById = new Map();
+for (const cd of clubsSnap.docs) clubById.set(cd.id, cd.data() || {});
+
+const createdCount = await processClubsSchedules(clubsSnap);
+const consejoSent = await processConsejoDelBar(clubsSnap);
+const { sentCount: convSent, syncedConvs, nerfAppliedCount } = await processRecentConvocatorias(clubById);
+
+// Mantenimiento diario (1 vez/día a partir de las 04:00 Madrid, o con FORCE_MAINTENANCE=true)
+const madridNow = getMadridParts(now);
+const maintRef = db.collection("system").doc("maintenance");
+const maintSnap = await maintRef.get();
+const lastRunKey = maintSnap.exists ? maintSnap.data()?.lastDailyRunDateKey : "";
+const shouldRunDaily = forceMaintenance || (madridNow.hour >= 4 && lastRunKey !== madridNow.dateKey);
+
+let rosterSynced = 0;
+let cleanupStats = { deletedConvs: 0, deletedAttendees: 0, deletedConsejos: 0 };
+if (shouldRunDaily) {
+  rosterSynced = await syncClubMembersRoster(clubsSnap);
+  cleanupStats = await cleanupOldData(clubsSnap);
+  await maintRef.set(
+    {
+      lastDailyRunDateKey: madridNow.dateKey,
+      lastRunAt: FieldValue.serverTimestamp(),
+      retentionDays: RETENTION_DAYS,
+      rosterSynced,
+      ...cleanupStats
+    },
+    { merge: true }
+  );
+}
+
 console.log(
-  `Auto-partidos: ${createdCount}, Convs sincronizadas: ${syncedConvs}, Bajadas aplicadas: ${nerfAppliedCount}, Plantillas sincronizadas: ${rosterSynced}, Push -> Consejo: ${consejoSent}, Partidos/MVP/Bajada: ${convSent}`
+  `Auto-partidos: ${createdCount}, Convs sync: ${syncedConvs}, Bajadas: ${nerfAppliedCount}, Push -> Consejo: ${consejoSent}, Partidos/MVP/Bajada: ${convSent}` +
+    (shouldRunDaily
+      ? ` | Diario -> Plantillas: ${rosterSynced}, Borrados(>${RETENTION_DAYS}d): ${cleanupStats.deletedConvs} convs / ${cleanupStats.deletedAttendees} asist. / ${cleanupStats.deletedConsejos} consejos`
+      : ` | Diario: omitido (ya ejecutado ${lastRunKey || "pend. 04:00"})`)
 );
