@@ -220,6 +220,29 @@ function sanitizeStatsForRoster(raw) {
   };
 }
 
+const GK_KEYS = ["estirada", "paradas", "saque", "reflejos", "velocidad", "posicionamiento"];
+
+function hasGkStatsForRoster(raw) {
+  return Boolean(raw && typeof raw === "object" && GK_KEYS.every((k) => Number.isFinite(Number(raw[k]))));
+}
+
+function sanitizeGkStatsForRoster(raw) {
+  const s = raw || {};
+  const clamp = (v) => {
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n)) return 60;
+    return Math.min(99, Math.max(1, n));
+  };
+  return {
+    estirada: clamp(s.estirada),
+    paradas: clamp(s.paradas),
+    saque: clamp(s.saque),
+    reflejos: clamp(s.reflejos),
+    velocidad: clamp(s.velocidad),
+    posicionamiento: clamp(s.posicionamiento)
+  };
+}
+
 function sameRosterData(a, b) {
   if (!a) return false;
   if (a.userId !== b.userId) return false;
@@ -232,9 +255,17 @@ function sameRosterData(a, b) {
   if (pA.length !== pB.length || pA.some((v, i) => v !== pB[i])) return false;
   const sA = a.stats || {};
   const sB = b.stats || {};
-  return ["ritmo", "tiro", "pase", "regate", "defensa", "fisico"].every(
+  const fieldOk = ["ritmo", "tiro", "pase", "regate", "defensa", "fisico"].every(
     (k) => Number(sA[k]) === Number(sB[k])
   );
+  if (!fieldOk) return false;
+  const aHasGk = hasGkStatsForRoster(a.gkStats);
+  const bHasGk = hasGkStatsForRoster(b.gkStats);
+  if (aHasGk !== bHasGk) return false;
+  if (aHasGk) {
+    return GK_KEYS.every((k) => Number(a.gkStats[k]) === Number(b.gkStats[k]));
+  }
+  return true;
 }
 
 // 0. Sincroniza la plantilla pública interna clubs/{clubId}/members/{uid} desde players/{uid}
@@ -278,6 +309,9 @@ async function syncClubMembersRoster() {
         avatarBase64: String(p.avatarBase64 || "").trim().slice(0, 60000),
         statsLocked: p.statsLocked === true
       };
+      if (hasGkStatsForRoster(p.gkStats)) {
+        desired.gkStats = sanitizeGkStatsForRoster(p.gkStats);
+      }
 
       if (!sameRosterData(existingByUid.get(uid), desired)) {
         await clubDoc.ref.collection("members").doc(uid).set({

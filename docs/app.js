@@ -39,8 +39,13 @@ import {
 } from "./push-notifications.js";
 import {
   POSITIONS,
+  hasPosition,
   sanitizeStats,
+  hasGkStats,
+  sanitizeGkStats,
   calculateOverall,
+  calculateGkOverall,
+  calculateEffectiveOverall,
   generateRandomTeams
 } from "./team-generator.js";
 import {
@@ -71,6 +76,14 @@ const STAT_META = [
   ["regate", "REG", "Regate"],
   ["defensa", "DEF", "Defensa"],
   ["fisico", "FIS", "Físico"]
+];
+const GK_STAT_META = [
+  ["estirada", "EST", "Estirada"],
+  ["paradas", "PAR", "Paradas"],
+  ["saque", "SAQ", "Saque"],
+  ["reflejos", "REF", "Reflejos"],
+  ["velocidad", "VEL", "Velocidad"],
+  ["posicionamiento", "POS", "Posicionamiento"]
 ];
 const POS_LABEL = {
   POR: "Portero",
@@ -133,8 +146,10 @@ const state = {
 
   tab: "partidos", // partidos | equipos | plantilla | perfil
   teamsView: "pitch", // pitch | list
+  plantillaView: "cards", // cards | list
   plantillaSort: "ovr", // ovr | name | mvp | pos
   plantillaFilter: "all", // all | pending | confirmed | declined
+  cardModeByUid: {}, // { [uid]: "gk" | "field" }
   balanceByRating: false,
   dismissedCaseKeys: new Set(),
   manualCaseKey: null,
@@ -228,6 +243,28 @@ function ovrBadgeClass(ovr) {
   return "ovr-low";
 }
 
+function futTierClass(ovr) {
+  if (ovr === null || ovr === undefined || !Number.isFinite(Number(ovr))) return "fut-empty";
+  if (ovr >= 85) return "fut-special";
+  if (ovr >= 75) return "fut-gold";
+  if (ovr >= 65) return "fut-silver";
+  return "fut-bronze";
+}
+
+function getPlayerRoles(positions) {
+  const arr = Array.isArray(positions) && positions.length ? positions : ["MED"];
+  const hasGk = hasPosition(arr, "POR");
+  const hasField = arr.some((p) => String(p || "").toUpperCase() !== "POR");
+  const isPrimaryGk = String(arr[0] || "").toUpperCase() === "POR";
+  const outfieldPos = arr.find((p) => String(p || "").toUpperCase() !== "POR") || "MED";
+  return { hasGk, hasField, isPrimaryGk, isDual: hasGk && hasField, outfieldPos };
+}
+
+function cloneGkOrFallback(rawGk, fallbackStats) {
+  if (hasGkStats(rawGk)) return sanitizeGkStats(rawGk);
+  return sanitizeGkStats(null, calculateOverall(fallbackStats || {}));
+}
+
 function statBarClass(val) {
   if (val >= 85) return "high";
   if (val >= 70) return "mid";
@@ -303,6 +340,7 @@ function normalizeAttendee(docSnap) {
     displayName: d.displayName || "Jugador",
     preferredPositions: Array.isArray(d.preferredPositions) && d.preferredPositions.length ? d.preferredPositions : ["MED"],
     stats: sanitizeStats(d.stats),
+    gkStats: hasGkStats(d.gkStats) ? sanitizeGkStats(d.gkStats) : null,
     photoUrl: d.photoUrl || "",
     avatarBase64: d.avatarBase64 || "",
     guest: d.guest === true,
@@ -494,6 +532,7 @@ function normalizeClubMember(docSnap) {
     displayName: d.displayName || "Jugador",
     preferredPositions: Array.isArray(d.preferredPositions) && d.preferredPositions.length ? d.preferredPositions : ["MED"],
     stats: sanitizeStats(d.stats),
+    gkStats: hasGkStats(d.gkStats) ? sanitizeGkStats(d.gkStats) : null,
     photoUrl: d.photoUrl || "",
     avatarBase64: d.avatarBase64 || "",
     statsLocked: d.statsLocked === true
@@ -536,7 +575,7 @@ function buildMemberRosterPayload(uid, source) {
   const positions = Array.isArray(source.preferredPositions) && source.preferredPositions.length
     ? source.preferredPositions.slice(0, 2)
     : ["MED"];
-  return {
+  const payload = {
     userId: uid,
     displayName: String(source.displayName || "Jugador").trim().slice(0, 40),
     preferredPositions: positions,
@@ -545,6 +584,10 @@ function buildMemberRosterPayload(uid, source) {
     avatarBase64: String(source.avatarBase64 || "").trim().slice(0, MAX_AVATAR_BASE64),
     statsLocked: source.statsLocked === true
   };
+  if (hasGkStats(source.gkStats)) {
+    payload.gkStats = sanitizeGkStats(source.gkStats);
+  }
+  return payload;
 }
 
 async function syncMemberRosterAcrossClubs(uid, clubIds, payload) {
@@ -651,6 +694,7 @@ function subscribeConsejos() {
             offenderPhotoUrl: d.offenderPhotoUrl || "",
             offenderAvatarBase64: d.offenderAvatarBase64 || "",
             stats: sanitizeStats(d.stats),
+            gkStats: hasGkStats(d.gkStats) ? sanitizeGkStats(d.gkStats) : null,
             overall: Number(d.overall) || calculateOverall(d.stats),
             votesYes: extractBoolMap(d.votesYes),
             votesNo: extractBoolMap(d.votesNo),
@@ -708,6 +752,7 @@ function subscribeUserData(user) {
           displayName: d.displayName || "",
           preferredPositions: Array.isArray(d.preferredPositions) && d.preferredPositions.length ? d.preferredPositions : ["MED"],
           stats: sanitizeStats(d.stats),
+          gkStats: hasGkStats(d.gkStats) ? sanitizeGkStats(d.gkStats) : null,
           statsLocked: d.statsLocked === true,
           photoUrl: d.photoUrl || "",
           avatarBase64: d.avatarBase64 || "",
@@ -718,6 +763,7 @@ function subscribeUserData(user) {
           state.profile.displayName,
           state.profile.preferredPositions,
           state.profile.stats,
+          state.profile.gkStats,
           state.profile.statsLocked,
           state.profile.photoUrl,
           state.profile.avatarBase64.length,
@@ -730,6 +776,7 @@ function subscribeUserData(user) {
             primaryPos: state.profile.preferredPositions[0] || "MED",
             secondaryPos: state.profile.preferredPositions[1] || "",
             stats: { ...state.profile.stats },
+            gkStats: cloneGkOrFallback(state.profile.gkStats, state.profile.stats),
             photoUrl: state.profile.photoUrl,
             avatarBase64: state.profile.avatarBase64,
             notificationsEnabled: state.profile.notificationsEnabled
@@ -743,6 +790,7 @@ function subscribeUserData(user) {
             primaryPos: "MED",
             secondaryPos: "",
             stats: sanitizeStats({}),
+            gkStats: sanitizeGkStats({}),
             photoUrl: (user.photoURL || "").slice(0, 500),
             avatarBase64: "",
             notificationsEnabled: true
@@ -914,6 +962,8 @@ async function savePlayerProfile(draft) {
   const positions = [draft.primaryPos];
   if (draft.secondaryPos && draft.secondaryPos !== draft.primaryPos) positions.push(draft.secondaryPos);
   const cleanStats = sanitizeStats(draft.stats);
+  const { hasGk, hasField } = getPlayerRoles(positions);
+  const cleanGkStats = hasGk ? sanitizeGkStats(draft.gkStats, calculateOverall(cleanStats)) : null;
   const cleanPhotoUrl = String(draft.photoUrl || "").trim().slice(0, 500);
   const cleanAvatarBase64 = String(draft.avatarBase64 || "").trim();
   if (cleanAvatarBase64.length > MAX_AVATAR_BASE64) {
@@ -929,9 +979,14 @@ async function savePlayerProfile(draft) {
     const data = existing.data() || {};
     const isLocked = data.statsLocked === true;
     const prevStats = data.stats || null;
-    statsChanged =
+    const prevGk = hasGkStats(data.gkStats) ? sanitizeGkStats(data.gkStats) : null;
+    const fieldChanged =
       !prevStats ||
       STAT_META.some(([k]) => Math.round(Number(prevStats[k])) !== cleanStats[k]);
+    const gkChanged =
+      Boolean(cleanGkStats) &&
+      (!prevGk || GK_STAT_META.some(([k]) => prevGk[k] !== cleanGkStats[k]));
+    statsChanged = fieldChanged || gkChanged;
 
     const updates = {
       displayName: cleanName,
@@ -943,11 +998,12 @@ async function savePlayerProfile(draft) {
     };
     if (!isLocked || state.isAdmin) {
       updates.stats = cleanStats;
+      if (cleanGkStats) updates.gkStats = cleanGkStats;
       statsWereApplied = true;
     }
     await updateDoc(ref, updates);
   } else {
-    await setDoc(ref, {
+    const createDoc = {
       userId: uid,
       displayName: cleanName,
       preferredPositions: positions,
@@ -957,7 +1013,9 @@ async function savePlayerProfile(draft) {
       notificationsEnabled: Boolean(draft.notificationsEnabled),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp()
-    });
+    };
+    if (cleanGkStats) createDoc.gkStats = cleanGkStats;
+    await setDoc(ref, createDoc);
     statsWereApplied = true;
   }
 
@@ -965,10 +1023,12 @@ async function savePlayerProfile(draft) {
   const freshSnap = await getDoc(ref);
   const freshData = freshSnap.exists() ? freshSnap.data() || {} : {};
   const finalStats = sanitizeStats(freshData.stats || cleanStats);
+  const finalGkStats = hasGkStats(freshData.gkStats) ? sanitizeGkStats(freshData.gkStats) : null;
   const rosterPayload = buildMemberRosterPayload(uid, {
     displayName: freshData.displayName || cleanName,
     preferredPositions: freshData.preferredPositions || positions,
     stats: finalStats,
+    gkStats: finalGkStats,
     photoUrl: freshData.photoUrl ?? cleanPhotoUrl,
     avatarBase64: freshData.avatarBase64 ?? cleanAvatarBase64,
     statsLocked: freshData.statsLocked === true
@@ -985,8 +1045,10 @@ async function savePlayerProfile(draft) {
     memberClubIds.forEach((cid) => syncedOwnRosterSigs.set(`${cid}_${uid}`, sig));
   }
 
-  const overall = calculateOverall(finalStats);
-  if (statsWereApplied && overall >= CONSEJO_THRESHOLD) {
+  const fieldOvr = hasField ? calculateOverall(finalStats) : 0;
+  const gkOvr = hasGk && finalGkStats ? calculateGkOverall(finalGkStats) : 0;
+  const triggerOvr = Math.max(fieldOvr, gkOvr);
+  if (statsWereApplied && triggerOvr >= CONSEJO_THRESHOLD) {
     await summonConsejoDelBarIfNeeded(
       uid,
       freshData.clubId || null,
@@ -994,13 +1056,14 @@ async function savePlayerProfile(draft) {
       rosterPayload.photoUrl,
       rosterPayload.avatarBase64,
       finalStats,
-      overall,
+      hasGk ? finalGkStats : null,
+      triggerOvr,
       statsChanged
     );
   }
 }
 
-async function summonConsejoDelBarIfNeeded(uid, fallbackClubId, offenderName, photoUrl, avatarBase64, stats, overall, resetVotes) {
+async function summonConsejoDelBarIfNeeded(uid, fallbackClubId, offenderName, photoUrl, avatarBase64, stats, gkStats, overall, resetVotes) {
   try {
     const clubQ = query(collection(db, "clubs"), where("memberUids", "array-contains", uid));
     const clubSnap = await getDocs(clubQ);
@@ -1018,7 +1081,7 @@ async function summonConsejoDelBarIfNeeded(uid, fallbackClubId, offenderName, ph
           offenderAvatarBase64: avatarBase64
         });
       } else {
-        await setDoc(caseRef, {
+        const payload = {
           clubId,
           offenderName,
           offenderPhotoUrl: photoUrl,
@@ -1029,7 +1092,9 @@ async function summonConsejoDelBarIfNeeded(uid, fallbackClubId, offenderName, ph
           votesNo: {},
           status: "ACTIVE",
           createdAt: serverTimestamp()
-        });
+        };
+        if (hasGkStats(gkStats)) payload.gkStats = sanitizeGkStats(gkStats);
+        await setDoc(caseRef, payload);
       }
     }
   } catch (err) {
@@ -1327,10 +1392,11 @@ async function setMyAttendance(conv, confirming) {
   const positions = profile.preferredPositions.slice(0, 2);
   if (positions.length === 0) positions.push("MED");
   const stats = sanitizeStats(profile.stats);
+  const gkStatsPayload = hasGkStats(profile.gkStats) ? sanitizeGkStats(profile.gkStats) : null;
   const existing = await getDoc(attRef);
 
   if (existing.exists()) {
-    await updateDoc(attRef, {
+    const upd = {
       displayName: profile.displayName,
       preferredPositions: positions,
       stats,
@@ -1338,10 +1404,12 @@ async function setMyAttendance(conv, confirming) {
       avatarBase64: String(profile.avatarBase64 || "").slice(0, MAX_AVATAR_BASE64),
       attendanceStatus: status,
       updatedAt: serverTimestamp()
-    });
+    };
+    if (gkStatsPayload) upd.gkStats = gkStatsPayload;
+    await updateDoc(attRef, upd);
   } else {
     const members = Array.from(new Set([...(conv.memberUids || []), uid]));
-    await setDoc(attRef, {
+    const attDoc = {
       convocatoriaId: conv.id,
       clubId: conv.clubId,
       userId: uid,
@@ -1356,7 +1424,9 @@ async function setMyAttendance(conv, confirming) {
       attendanceStatus: status,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp()
-    });
+    };
+    if (gkStatsPayload) attDoc.gkStats = gkStatsPayload;
+    await setDoc(attRef, attDoc);
     await updateDoc(convRef, {
       attendeeIds: arrayUnion(uid),
       updatedAt: serverTimestamp()
@@ -1372,18 +1442,12 @@ async function addSubstitute(conv, name, primaryPos, secondaryPos, overall) {
   if (secondaryPos && secondaryPos !== primaryPos) positions.push(secondaryPos);
   const v = Math.min(99, Math.max(1, Math.round(Number(overall) || 60)));
   const stats = { ritmo: v, tiro: v, pase: v, regate: v, defensa: v, fisico: v };
-
-  const guestId = `guest_${randomHex(10)}`;
-  const convRef = doc(db, "convocatorias", conv.id);
-  const attRef = doc(db, "convocatorias", conv.id, "attendees", guestId);
-  const members = Array.from(new Set([...(conv.memberUids || []), uid]));
-
-  await setDoc(attRef, {
+  const guestDoc = {
     convocatoriaId: conv.id,
     clubId: conv.clubId,
     userId: "",
     addedByUid: uid,
-    memberUids: members,
+    memberUids: Array.from(new Set([...(conv.memberUids || []), uid])),
     displayName: cleanName,
     preferredPositions: positions,
     stats,
@@ -1393,7 +1457,16 @@ async function addSubstitute(conv, name, primaryPos, secondaryPos, overall) {
     attendanceStatus: "CONFIRMED",
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
-  });
+  };
+  if (hasPosition(positions, "POR")) {
+    guestDoc.gkStats = { estirada: v, paradas: v, saque: v, reflejos: v, velocidad: v, posicionamiento: v };
+  }
+
+  const guestId = `guest_${randomHex(10)}`;
+  const convRef = doc(db, "convocatorias", conv.id);
+  const attRef = doc(db, "convocatorias", conv.id, "attendees", guestId);
+
+  await setDoc(attRef, guestDoc);
   await updateDoc(convRef, {
     attendeeIds: arrayUnion(guestId),
     updatedAt: serverTimestamp()
@@ -1407,12 +1480,16 @@ async function updateGuestAttendee(convId, attId, name, primaryPos, secondaryPos
   if (secondaryPos && secondaryPos !== primaryPos) positions.push(secondaryPos);
   const v = Math.min(99, Math.max(1, Math.round(Number(overall) || 60)));
   const stats = { ritmo: v, tiro: v, pase: v, regate: v, defensa: v, fisico: v };
-  await updateDoc(doc(db, "convocatorias", convId, "attendees", attId), {
+  const upd = {
     displayName: cleanName,
     preferredPositions: positions,
     stats,
     updatedAt: serverTimestamp()
-  });
+  };
+  if (hasPosition(positions, "POR")) {
+    upd.gkStats = { estirada: v, paradas: v, saque: v, reflejos: v, velocidad: v, posicionamiento: v };
+  }
+  await updateDoc(doc(db, "convocatorias", convId, "attendees", attId), upd);
 }
 
 async function removeAttendee(convId, attId) {
@@ -1554,6 +1631,8 @@ async function adminUpdatePlayer(targetUid, draft) {
   const positions = [draft.primaryPos];
   if (draft.secondaryPos && draft.secondaryPos !== draft.primaryPos) positions.push(draft.secondaryPos);
   const stats = sanitizeStats(draft.stats);
+  const hasGk = hasPosition(positions, "POR");
+  const cleanGkStats = hasGk ? sanitizeGkStats(draft.gkStats, calculateOverall(stats)) : null;
 
   const playerUpdates = {
     displayName: cleanName,
@@ -1562,6 +1641,7 @@ async function adminUpdatePlayer(targetUid, draft) {
     statsLocked: Boolean(draft.statsLocked),
     updatedAt: serverTimestamp()
   };
+  if (cleanGkStats) playerUpdates.gkStats = cleanGkStats;
   if (draft.clearPhoto) {
     playerUpdates.photoUrl = "";
     playerUpdates.avatarBase64 = "";
@@ -1593,6 +1673,7 @@ async function adminUpdatePlayer(targetUid, draft) {
       const asnap = await getDoc(attRef);
       if (asnap.exists()) {
         const au = { displayName: cleanName, preferredPositions: positions, stats, updatedAt: serverTimestamp() };
+        if (cleanGkStats) au.gkStats = cleanGkStats;
         if (draft.clearPhoto) {
           au.photoUrl = "";
           au.avatarBase64 = "";
@@ -1633,29 +1714,67 @@ function renderPosSelectorHtml(prefix, primary, secondary) {
   `;
 }
 
-function renderStatSlidersHtml(prefix, stats, disabled = false) {
-  const s = sanitizeStats(stats);
-  const ovr = calculateOverall(s);
+function renderSingleStatBlockHtml(prefix, group, title, meta, values, calcFn, disabled = false) {
+  const ovr = calcFn(values);
   return `
-    <div class="row-between">
-      <span class="title-sm">Estadísticas</span>
-      <span class="row" style="gap:6px;">
-        <span class="text-xs">Media</span>
-        <span class="ovr-badge ${ovrBadgeClass(ovr)}" id="${prefix}-ovr">${ovr}</span>
-      </span>
-    </div>
-    ${STAT_META.map(
-      ([key, short, label]) => `
-      <div class="stat-row">
-        <div class="row-between">
-          <span class="text-xs" style="font-weight:700;">${short} · ${label}</span>
-          <span class="title-sm" id="${prefix}-val-${key}">${s[key]}</span>
-        </div>
-        <input type="range" min="1" max="99" value="${s[key]}" data-stat-prefix="${prefix}" data-stat-key="${key}" ${disabled ? "disabled" : ""} />
+    <div class="stat-group-box">
+      <div class="row-between">
+        <span class="title-sm">${esc(title)}</span>
+        <span class="row" style="gap:6px;">
+          <span class="text-xs">Media</span>
+          <span class="ovr-badge ${ovrBadgeClass(ovr)}" id="${prefix}-${group}-ovr">${ovr}</span>
+        </span>
       </div>
-    `
-    ).join("")}
+      ${meta
+        .map(
+          ([key, short, label]) => `
+        <div class="stat-row">
+          <div class="row-between">
+            <span class="text-xs" style="font-weight:700;">${short} · ${label}</span>
+            <span class="title-sm" id="${prefix}-${group}-val-${key}">${values[key]}</span>
+          </div>
+          <input type="range" min="1" max="99" value="${values[key]}" data-stat-prefix="${prefix}" data-stat-group="${group}" data-stat-key="${key}" ${disabled ? "disabled" : ""} />
+        </div>
+      `
+        )
+        .join("")}
+    </div>
   `;
+}
+
+function renderRoleStatsEditorHtml(prefix, primaryPos, secondaryPos, stats, gkStats, disabled = false) {
+  const positions = [primaryPos, secondaryPos].filter(Boolean);
+  const { hasGk, hasField, isPrimaryGk } = getPlayerRoles(positions);
+  const s = sanitizeStats(stats);
+  const gk = hasGk ? sanitizeGkStats(gkStats, calculateOverall(s)) : null;
+
+  const gkBlock = hasGk
+    ? renderSingleStatBlockHtml(
+        prefix,
+        "gk",
+        "🧤 Estadísticas de portero",
+        GK_STAT_META,
+        gk,
+        calculateGkOverall,
+        disabled
+      )
+    : "";
+  const fieldBlock = hasField
+    ? renderSingleStatBlockHtml(
+        prefix,
+        "field",
+        hasGk ? "⚽ Estadísticas de campo (2ª pos.)" : "Estadísticas de jugador",
+        STAT_META,
+        s,
+        calculateOverall,
+        disabled
+      )
+    : "";
+
+  if (hasGk && hasField) {
+    return `<div class="col" style="gap:10px;">${isPrimaryGk ? gkBlock + fieldBlock : fieldBlock + gkBlock}</div>`;
+  }
+  return hasGk ? gkBlock : fieldBlock;
 }
 
 function renderSchedulePreviewText(draft) {
@@ -1791,6 +1910,7 @@ function renderOnboardingProfileScreen() {
     primaryPos: "MED",
     secondaryPos: "",
     stats: sanitizeStats({}),
+    gkStats: sanitizeGkStats({}),
     photoUrl: "",
     avatarBase64: "",
     notificationsEnabled: true
@@ -1825,7 +1945,7 @@ function renderOnboardingProfileScreen() {
 
           ${renderPosSelectorHtml("onboard", d.primaryPos, d.secondaryPos)}
           <div class="divider"></div>
-          ${renderStatSlidersHtml("onboard", d.stats, false)}
+          ${renderRoleStatsEditorHtml("onboard", d.primaryPos, d.secondaryPos, d.stats, d.gkStats, false)}
 
           <button class="btn btn-primary btn-block" data-action="save-onboard" ${state.busy ? "disabled" : ""}>
             ${state.busy ? "Guardando..." : "Guardar y continuar"}
@@ -2002,7 +2122,8 @@ function renderMvpRankingCard(club) {
 
 function renderAttendeeRow(att, isCompleted) {
   const isMe = !att.guest && att.userId === state.user.uid;
-  const ovr = calculateOverall(att.stats);
+  const isGkCard = String(att.preferredPositions?.[0] || "").toUpperCase() === "POR" && hasGkStats(att.gkStats);
+  const ovr = calculateEffectiveOverall(att.stats, att.gkStats, att.preferredPositions);
   const canEditGuest = !isCompleted && att.guest;
   const canRemove = !isCompleted && (att.guest || isMe);
   return `
@@ -2013,7 +2134,7 @@ function renderAttendeeRow(att, isCompleted) {
           <div class="col flex-1">
             <div class="row-wrap" style="gap:6px;">
               <span class="title-sm truncate">${esc(att.displayName)}${isMe ? " (Tú)" : ""}</span>
-              <span class="ovr-badge ${ovrBadgeClass(ovr)}">${ovr}</span>
+              <span class="ovr-badge ${ovrBadgeClass(ovr)}">${isGkCard ? "🧤 " : ""}${ovr}</span>
               ${att.guest ? `<span class="pill-guest">Suplente</span>` : ""}
             </div>
             <div class="row" style="gap:6px;">
@@ -2448,10 +2569,26 @@ function getActiveClubRosterEntries(club) {
     const selfP = uid === state.user?.uid ? state.profile : null;
 
     const src = m || adm || selfP || att;
-    const hasStats = Boolean(src && src.stats);
-    const stats = hasStats ? sanitizeStats(src.stats) : null;
-    const overall = stats ? calculateOverall(stats) : null;
     const positions = src?.preferredPositions?.length ? src.preferredPositions : [];
+    const stats = src && src.stats ? sanitizeStats(src.stats) : null;
+    const gkStats =
+      hasGkStats(m?.gkStats)
+        ? sanitizeGkStats(m.gkStats)
+        : hasGkStats(adm?.gkStats)
+        ? sanitizeGkStats(adm.gkStats)
+        : hasGkStats(selfP?.gkStats)
+        ? sanitizeGkStats(selfP.gkStats)
+        : hasGkStats(att?.gkStats)
+        ? sanitizeGkStats(att.gkStats)
+        : null;
+
+    const roles = getPlayerRoles(positions);
+    const overall = stats
+      ? calculateEffectiveOverall(stats, gkStats, positions)
+      : gkStats
+      ? calculateGkOverall(gkStats)
+      : null;
+
     const matchStatus = isActiveMatch
       ? att?.attendanceStatus === "CONFIRMED"
         ? "CONFIRMED"
@@ -2462,10 +2599,14 @@ function getActiveClubRosterEntries(club) {
 
     return {
       userId: uid,
-      displayName: src?.displayName || "Jugador sin ficha aún",
+      displayName: src?.displayName || "Jugador sin ficha",
       positions,
+      roles,
       stats,
+      gkStats,
       overall,
+      fieldOverall: stats ? calculateOverall(stats) : null,
+      gkOverall: gkStats ? calculateGkOverall(gkStats) : null,
       hasProfile: Boolean(src),
       avatarBase64: src?.avatarBase64 || "",
       photoUrl: src?.photoUrl || "",
@@ -2476,6 +2617,114 @@ function getActiveClubRosterEntries(club) {
       matchStatus
     };
   });
+}
+
+function getCardDisplayMode(entry) {
+  if (!entry.roles.hasGk) return "field";
+  const saved = state.cardModeByUid[entry.userId];
+  if (entry.roles.isDual) {
+    if (saved === "gk" || saved === "field") return saved;
+    return entry.roles.isPrimaryGk ? "gk" : "field";
+  }
+  return entry.gkStats ? "gk" : "field";
+}
+
+function renderFutCardHtml(e) {
+  const mode = getCardDisplayMode(e);
+  const showGk = mode === "gk" && Boolean(e.gkStats);
+  const displayOvr = e.hasProfile ? (showGk ? e.gkOverall : e.fieldOverall) : null;
+  const tier = futTierClass(displayOvr);
+  const mainPos = e.positions[0] || "";
+  const secondPos = e.positions[1] || "";
+  const badgePos = showGk
+    ? "POR"
+    : e.roles.isPrimaryGk && e.roles.isDual
+    ? e.roles.outfieldPos
+    : mainPos || "—";
+
+  const avatarSrc = safeImageSrc(e.avatarBase64, e.photoUrl);
+  const avatarInner = avatarSrc
+    ? `<img src="${esc(avatarSrc)}" alt="${esc(e.displayName)}" loading="lazy" />`
+    : `<span class="fut-initials">${esc(initials(e.displayName))}</span>`;
+
+  const statusHtml =
+    e.matchStatus === "CONFIRMED"
+      ? `<span class="fut-status confirmed" title="Confirmado para jugar">✓ Juega</span>`
+      : e.matchStatus === "DECLINED"
+      ? `<span class="fut-status declined" title="No asiste">✕ No va</span>`
+      : e.matchStatus === "PENDING"
+      ? `<span class="fut-status pending" title="Aún sin responder">👀 Pend.</span>`
+      : "";
+
+  const leftStats = showGk ? GK_STAT_META.slice(0, 3) : STAT_META.slice(0, 3);
+  const rightStats = showGk ? GK_STAT_META.slice(3, 6) : STAT_META.slice(3, 6);
+  const statObj = showGk ? e.gkStats : e.stats;
+  const missingGkNote = e.roles.hasGk && !e.gkStats && e.hasProfile && e.roles.isPrimaryGk;
+
+  return `
+    <div class="fut-card ${tier}${showGk ? " fut-is-gk" : ""}">
+      <div class="fut-card-hit" role="button" tabindex="0" data-action="open-player-card" data-source="roster" data-player-id="${esc(e.userId)}" data-slot-name="${esc(e.displayName)}" data-slot-guest="0">
+        <div class="fut-topbar">
+          <div class="fut-flags">
+            ${e.isOwner ? `<span title="Creador de la peña">👑</span>` : ""}
+            ${e.statsLocked ? `<span title="Notas fijadas por admin">🔒</span>` : ""}
+            ${e.mvpCount > 0 ? `<span class="fut-mvp">🏆${e.mvpCount}</span>` : ""}
+          </div>
+          ${statusHtml}
+        </div>
+
+        <div class="fut-hero">
+          <div class="fut-rating-col">
+            <div class="fut-ovr">${displayOvr !== null ? displayOvr : "--"}</div>
+            <div class="fut-pos">${esc(badgePos)}</div>
+            ${secondPos ? `<div class="fut-pos-sub">${esc(e.roles.isPrimaryGk && !showGk ? "POR" : secondPos)}</div>` : ""}
+            ${showGk ? `<div class="fut-gk-icon" title="Carta de portero">🧤</div>` : ""}
+          </div>
+          <div class="fut-photo-wrap">
+            ${avatarInner}
+          </div>
+        </div>
+
+        <div class="fut-name" title="${esc(e.displayName)}">
+          ${esc(e.displayName)}${e.isMe ? " · TÚ" : ""}
+        </div>
+
+        <div class="fut-divider"></div>
+
+        ${
+          statObj
+            ? `<div class="fut-stats-grid">
+                <div class="fut-stat-col">
+                  ${leftStats
+                    .map(
+                      ([k, short]) => `<div class="fut-stat-item"><span class="fut-stat-val">${statObj[k]}</span><span class="fut-stat-lbl">${short}</span></div>`
+                    )
+                    .join("")}
+                </div>
+                <div class="fut-stat-sep"></div>
+                <div class="fut-stat-col">
+                  ${rightStats
+                    .map(
+                      ([k, short]) => `<div class="fut-stat-item"><span class="fut-stat-val">${statObj[k]}</span><span class="fut-stat-lbl">${short}</span></div>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+              ${missingGkNote ? `<div class="fut-legacy-note">Stats de campo (sin GK aún)</div>` : ""}`
+            : `<div class="fut-empty-msg">Pendiente de<br/>sincronizar ficha</div>`
+        }
+      </div>
+
+      ${
+        e.roles.isDual && e.hasProfile
+          ? `<div class="fut-mode-switch">
+              <button type="button" class="fut-mode-btn${mode === "gk" ? " active" : ""}" data-action="card-mode-toggle" data-uid="${esc(e.userId)}" data-mode="gk"${!e.gkStats ? ' disabled title="Faltan stats de portero"' : ""}>🧤 POR</button>
+              <button type="button" class="fut-mode-btn${mode === "field" ? " active" : ""}" data-action="card-mode-toggle" data-uid="${esc(e.userId)}" data-mode="field">⚽ ${esc(e.roles.outfieldPos)}</button>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
 }
 
 function renderPlantillaTab() {
@@ -2536,7 +2785,7 @@ function renderPlantillaTab() {
         <div class="row-between">
           <div class="col flex-1">
             <h1 class="title-lg truncate">Plantilla · ${esc(club.name)}</h1>
-            <p class="text-muted">Todos los integrantes y sus medias, hayan votado o no.</p>
+            <p class="text-muted">Cartas de toda la peña, hayan respondido o no.</p>
           </div>
           <button class="btn-icon" data-action="share-club-code" title="Compartir código fijo">📤</button>
         </div>
@@ -2558,6 +2807,11 @@ function renderPlantillaTab() {
             <div class="roster-stat-val" style="${isActiveMatch && pendingCount > 0 ? "color:var(--amber);" : ""}">${isActiveMatch ? pendingCount : "—"}</div>
             <div class="roster-stat-lbl">Sin responder</div>
           </div>
+        </div>
+
+        <div class="btn-pair-equal">
+          <button class="btn btn-sm ${state.plantillaView === "cards" ? "btn-primary-soft" : "btn-outline"}" data-action="plantilla-view" data-view="cards">🃏 Cartas</button>
+          <button class="btn btn-sm ${state.plantillaView === "list" ? "btn-primary-soft" : "btn-outline"}" data-action="plantilla-view" data-view="list">☰ Lista</button>
         </div>
       </div>
 
@@ -2585,16 +2839,20 @@ function renderPlantillaTab() {
           ? `<div class="sub-surface"><p class="text-muted">Cargando integrantes...</p></div>`
           : filtered.length === 0
           ? `<div class="sub-surface"><p class="text-muted">No hay jugadores en este filtro.</p></div>`
+          : state.plantillaView === "cards"
+          ? `<div class="fut-grid">${filtered.map(renderFutCardHtml).join("")}</div>`
           : `<div class="list-gap">
               ${filtered
-                .map((e) => `
+                .map((e) => {
+                  const isGkPrimary = e.roles.isPrimaryGk && Boolean(e.gkStats);
+                  return `
                   <div class="card card-compact">
                     <div class="row player-tap" role="button" tabindex="0" data-action="open-player-card" data-source="roster" data-player-id="${esc(e.userId)}" data-slot-name="${esc(e.displayName)}" data-slot-guest="0">
                       ${avatarHtml(e.displayName, e.avatarBase64, e.photoUrl, 44, "avatar-reg")}
                       <div class="col flex-1">
                         <div class="row-wrap" style="gap:6px;">
                           <span class="title-sm truncate">${esc(e.displayName)}${e.isMe ? " (Tú)" : ""}${e.isOwner ? " 👑" : ""}</span>
-                          ${e.overall !== null ? `<span class="ovr-badge ${ovrBadgeClass(e.overall)}">${e.overall}</span>` : `<span class="pill-guest">Sin ficha</span>`}
+                          ${e.overall !== null ? `<span class="ovr-badge ${ovrBadgeClass(e.overall)}">${isGkPrimary ? "🧤 " : ""}${e.overall}</span>` : `<span class="pill-guest">Sin ficha</span>`}
                           ${e.statsLocked ? `<span class="text-xs" title="Notas fijadas por admin">🔒</span>` : ""}
                           ${e.mvpCount > 0 ? `<span class="ovr-badge ovr-gold">🏆 ${e.mvpCount}</span>` : ""}
                         </div>
@@ -2606,8 +2864,8 @@ function renderPlantillaTab() {
                       </div>
                       <span class="text-muted" style="font-size:18px;">›</span>
                     </div>
-                  </div>
-                `)
+                  </div>`;
+                })
                 .join("")}
             </div>`
       }
@@ -2624,7 +2882,10 @@ function renderPlantillaTab() {
 function renderPerfilTab() {
   const p = state.profile;
   const d = state.profileDraft;
-  const ovr = calculateOverall(p.stats);
+  const pRoles = getPlayerRoles(p.preferredPositions);
+  const ovr = calculateEffectiveOverall(p.stats, p.gkStats, p.preferredPositions);
+  const showGkSummary = pRoles.hasGk && hasGkStats(p.gkStats);
+  const showFieldSummary = pRoles.hasField || !showGkSummary;
   const statsLockedForUser = p.statsLocked && !state.isAdmin;
   const activeClub = getActiveClub();
 
@@ -2636,7 +2897,7 @@ function renderPerfilTab() {
           <div class="col flex-1">
             <div class="row-wrap" style="gap:6px;">
               <span class="title-lg truncate">${esc(p.displayName)}</span>
-              <span class="ovr-badge ${ovrBadgeClass(ovr)}">${ovr}</span>
+              <span class="ovr-badge ${ovrBadgeClass(ovr)}">${pRoles.isPrimaryGk && showGkSummary ? "🧤 " : ""}${ovr}</span>
             </div>
             <div class="row-wrap" style="gap:6px;">
               ${posBadgeHtml(p.preferredPositions[0])}
@@ -2645,11 +2906,30 @@ function renderPerfilTab() {
             </div>
           </div>
         </div>
-        <div class="mini-stats">
-          ${STAT_META.map(
-            ([k, short]) => `<div><div class="mini-stat-label">${short}</div><div class="mini-stat-val">${p.stats[k]}</div></div>`
-          ).join("")}
-        </div>
+        ${
+          showGkSummary
+            ? `<div class="col" style="gap:4px;">
+                <span class="text-xs" style="font-weight:700;">🧤 Portero · Media ${calculateGkOverall(p.gkStats)}</span>
+                <div class="mini-stats">
+                  ${GK_STAT_META.map(
+                    ([k, short]) => `<div><div class="mini-stat-label">${short}</div><div class="mini-stat-val">${p.gkStats[k]}</div></div>`
+                  ).join("")}
+                </div>
+              </div>`
+            : ""
+        }
+        ${
+          showFieldSummary
+            ? `<div class="col" style="gap:4px;">
+                ${showGkSummary ? `<span class="text-xs" style="font-weight:700;">⚽ Jugador de campo · Media ${calculateOverall(p.stats)}</span>` : ""}
+                <div class="mini-stats">
+                  ${STAT_META.map(
+                    ([k, short]) => `<div><div class="mini-stat-label">${short}</div><div class="mini-stat-val">${p.stats[k]}</div></div>`
+                  ).join("")}
+                </div>
+              </div>`
+            : ""
+        }
       </div>
 
       <div class="card">
@@ -2716,7 +2996,7 @@ function renderPerfilTab() {
         ${renderPosSelectorHtml("profile", d.primaryPos, d.secondaryPos)}
         <div class="divider"></div>
         ${statsLockedForUser ? `<p class="text-xs" style="color:var(--red);font-weight:700;">🔒 Un administrador ha fijado tus estadísticas.</p>` : ""}
-        ${renderStatSlidersHtml("profile", d.stats, statsLockedForUser)}
+        ${renderRoleStatsEditorHtml("profile", d.primaryPos, d.secondaryPos, d.stats, d.gkStats, statsLockedForUser)}
 
         <p class="text-xs">Si guardas una media de ${CONSEJO_THRESHOLD} o más, se convocará automáticamente al Consejo del BAR.</p>
 
@@ -2734,7 +3014,7 @@ function renderPerfilTab() {
           <div class="list-gap">
             ${state.allPlayers
               .map((pl) => {
-                const plOvr = calculateOverall(pl.stats);
+                const plOvr = calculateEffectiveOverall(pl.stats, pl.gkStats, pl.preferredPositions);
                 return `
                 <div class="sub-surface row-between">
                   <div class="row flex-1 player-tap" role="button" tabindex="0" style="min-width:0;" data-action="open-player-card" data-player-id="${esc(pl.id)}">
@@ -2836,11 +3116,20 @@ function renderConsejoOverlay(activeCase) {
             <span class="ovr-badge ovr-gold">${activeCase.overall}</span>
           </div>
           <div class="divider" style="background:#26332A;"></div>
-          <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;text-align:center;">
-            ${STAT_META.map(
-              ([k, short]) => `<div><div style="font-size:10px;color:#A7B3AC;font-weight:700;">${short}</div><div style="font-size:14px;font-weight:800;color:#FFF;">${activeCase.stats[k]}</div></div>`
-            ).join("")}
-          </div>
+          ${
+            hasGkStats(activeCase.gkStats) && calculateGkOverall(activeCase.gkStats) >= CONSEJO_THRESHOLD
+              ? `<div style="font-size:10px;color:#E5C158;font-weight:800;text-align:center;">🧤 STATS DE PORTERO</div>
+                 <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;text-align:center;">
+                   ${GK_STAT_META.map(
+                     ([k, short]) => `<div><div style="font-size:10px;color:#A7B3AC;font-weight:700;">${short}</div><div style="font-size:14px;font-weight:800;color:#FFF;">${activeCase.gkStats[k]}</div></div>`
+                   ).join("")}
+                 </div>`
+              : `<div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;text-align:center;">
+                   ${STAT_META.map(
+                     ([k, short]) => `<div><div style="font-size:10px;color:#A7B3AC;font-weight:700;">${short}</div><div style="font-size:14px;font-weight:800;color:#FFF;">${activeCase.stats[k]}</div></div>`
+                   ).join("")}
+                 </div>`
+          }
           <div style="font-size:12px;color:#E5C158;text-align:center;">Se ha puesto ${activeCase.overall} de media. ¿Se le mantiene o se le baja?</div>
         </div>
 
@@ -2922,7 +3211,14 @@ function buildPlayerCardModal(btn) {
     : fallbackSrc?.stats
     ? sanitizeStats(fallbackSrc.stats)
     : null;
-  const overall = stats ? calculateOverall(stats) : (btn.dataset.slotOvr ? Number(btn.dataset.slotOvr) : null);
+  const gkStats = hasGkStats(primarySrc?.gkStats)
+    ? sanitizeGkStats(primarySrc.gkStats)
+    : hasGkStats(fallbackSrc?.gkStats)
+    ? sanitizeGkStats(fallbackSrc.gkStats)
+    : null;
+  const overall = stats || gkStats
+    ? calculateEffectiveOverall(stats, gkStats, positions)
+    : (btn.dataset.slotOvr ? Number(btn.dataset.slotOvr) : null);
   const statsLocked = Boolean(clubMember?.statsLocked || adminPl?.statsLocked || selfProfile?.statsLocked);
   const realUid = isGuest ? "" : (clubMember?.userId || att?.userId || adminPl?.id || selfProfile?.userId || lookupId);
   const mvpEntry = realUid ? computeMvpRanking().find((r) => r.userId === realUid) : null;
@@ -2942,6 +3238,7 @@ function buildPlayerCardModal(btn) {
     avatarBase64,
     photoUrl,
     stats,
+    gkStats,
     overall,
     isGuest,
     canEditGuest: Boolean(isGuest && att && !isCompleted),
@@ -2983,23 +3280,35 @@ function renderModal() {
             </div>
           </div>
 
-          ${
-            m.stats
-              ? `<div class="stat-bars">
-                  ${STAT_META.map(([k, short, label]) => {
-                    const v = m.stats[k];
-                    return `
-                    <div class="stat-bar-row">
-                      <span class="stat-bar-label" title="${label}">${short}</span>
-                      <div class="stat-bar-track"><div class="stat-bar-fill ${statBarClass(v)}" style="width:${Math.max(4, v)}%"></div></div>
-                      <span class="stat-bar-val">${v}</span>
-                    </div>`;
-                  }).join("")}
-                </div>`
-              : m.overall !== null
-              ? `<div class="sub-surface"><p class="text-muted">Media registrada en este partido: <strong>${m.overall}</strong>. El desglose de atributos no está disponible todavía para este jugador.</p></div>`
-              : `<div class="sub-surface"><p class="text-muted">Este miembro aún no ha sincronizado su ficha en la plantilla. Aparecerá en cuanto abra la web o tras la próxima pasada de GitHub Actions.</p></div>`
-          }
+          ${(() => {
+            const roles = getPlayerRoles(m.positions);
+            const hasGkBlock = roles.hasGk && hasGkStats(m.gkStats);
+            const hasFieldBlock = Boolean(m.stats) && (roles.hasField || !hasGkBlock);
+            const renderBars = (meta, obj) => `<div class="stat-bars">
+              ${meta
+                .map(([k, short, label]) => {
+                  const v = obj[k];
+                  return `<div class="stat-bar-row">
+                    <span class="stat-bar-label" title="${label}">${short}</span>
+                    <div class="stat-bar-track"><div class="stat-bar-fill ${statBarClass(v)}" style="width:${Math.max(4, v)}%"></div></div>
+                    <span class="stat-bar-val">${v}</span>
+                  </div>`;
+                })
+                .join("")}
+            </div>`;
+            if (!hasGkBlock && !hasFieldBlock) {
+              return m.overall !== null
+                ? `<div class="sub-surface"><p class="text-muted">Media registrada en este partido: <strong>${m.overall}</strong>. El desglose de atributos no está disponible todavía para este jugador.</p></div>`
+                : `<div class="sub-surface"><p class="text-muted">Este miembro aún no ha sincronizado su ficha en la plantilla. Aparecerá en cuanto abra la web o tras la próxima pasada de GitHub Actions.</p></div>`;
+            }
+            const gkHtml = hasGkBlock
+              ? `<div class="col" style="gap:6px;"><span class="title-sm">🧤 Portero · Media ${calculateGkOverall(m.gkStats)}</span>${renderBars(GK_STAT_META, m.gkStats)}</div>`
+              : "";
+            const fieldHtml = hasFieldBlock
+              ? `<div class="col" style="gap:6px;">${hasGkBlock ? `<span class="title-sm">⚽ Jugador de campo · Media ${calculateOverall(m.stats)}</span>` : ""}${renderBars(STAT_META, m.stats)}</div>`
+              : "";
+            return roles.isPrimaryGk ? gkHtml + fieldHtml : fieldHtml + gkHtml;
+          })()}
 
           <div class="btn-pair-equal">
             ${
@@ -3136,7 +3445,7 @@ function renderModal() {
           </div>
           ${renderPosSelectorHtml("adm", m.primaryPos, m.secondaryPos)}
           <div class="divider"></div>
-          ${renderStatSlidersHtml("adm", m.stats, false)}
+          ${renderRoleStatsEditorHtml("adm", m.primaryPos, m.secondaryPos, m.stats, m.gkStats, false)}
           <div class="switch-row">
             <span class="title-sm">Bloquear que el jugador edite sus notas</span>
             <label class="switch">
@@ -3303,21 +3612,28 @@ document.addEventListener("input", (e) => {
   }
   if (el.dataset.statPrefix && el.dataset.statKey) {
     const prefix = el.dataset.statPrefix;
+    const group = el.dataset.statGroup === "gk" ? "gk" : "field";
     const key = el.dataset.statKey;
     const val = Math.round(Number(el.value));
-    let targetStats = null;
-    if (prefix === "onboard" && state.onboardDraft) targetStats = state.onboardDraft.stats;
-    else if (prefix === "profile" && state.profileDraft) targetStats = state.profileDraft.stats;
-    else if (prefix === "adm" && state.modal?.type === "admin-edit") targetStats = state.modal.stats;
-    if (targetStats) {
-      targetStats[key] = val;
-      const valEl = document.getElementById(`${prefix}-val-${key}`);
-      if (valEl) valEl.textContent = String(val);
-      const ovrEl = document.getElementById(`${prefix}-ovr`);
-      if (ovrEl) {
-        const ovr = calculateOverall(targetStats);
-        ovrEl.textContent = String(ovr);
-        ovrEl.className = `ovr-badge ${ovrBadgeClass(ovr)}`;
+    let targetObj = null;
+    if (prefix === "onboard" && state.onboardDraft) targetObj = state.onboardDraft;
+    else if (prefix === "profile" && state.profileDraft) targetObj = state.profileDraft;
+    else if (prefix === "adm" && state.modal?.type === "admin-edit") targetObj = state.modal;
+    if (targetObj) {
+      if (group === "gk" && !targetObj.gkStats) {
+        targetObj.gkStats = sanitizeGkStats(null, calculateOverall(targetObj.stats));
+      }
+      const targetStats = group === "gk" ? targetObj.gkStats : targetObj.stats;
+      if (targetStats) {
+        targetStats[key] = val;
+        const valEl = document.getElementById(`${prefix}-${group}-val-${key}`);
+        if (valEl) valEl.textContent = String(val);
+        const ovrEl = document.getElementById(`${prefix}-${group}-ovr`);
+        if (ovrEl) {
+          const ovr = group === "gk" ? calculateGkOverall(targetStats) : calculateOverall(targetStats);
+          ovrEl.textContent = String(ovr);
+          ovrEl.className = `ovr-badge ${ovrBadgeClass(ovr)}`;
+        }
       }
     }
   }
@@ -3412,6 +3728,21 @@ document.addEventListener("click", async (e) => {
   if (action === "teams-view") {
     state.teamsView = btn.dataset.view;
     render();
+    return;
+  }
+  if (action === "plantilla-view") {
+    state.plantillaView = btn.dataset.view === "list" ? "list" : "cards";
+    render();
+    return;
+  }
+  if (action === "card-mode-toggle") {
+    e.stopPropagation();
+    const uid = btn.dataset.uid;
+    const mode = btn.dataset.mode === "gk" ? "gk" : "field";
+    if (uid) {
+      state.cardModeByUid[uid] = mode;
+      render();
+    }
     return;
   }
   if (action === "plantilla-sort") {
@@ -3562,6 +3893,9 @@ document.addEventListener("click", async (e) => {
         if (target.secondaryPos === pos) target.secondaryPos = "";
       } else {
         target.secondaryPos = pos;
+      }
+      if (prefix !== "sub" && (target.primaryPos === "POR" || target.secondaryPos === "POR") && !target.gkStats) {
+        target.gkStats = sanitizeGkStats(null, calculateOverall(target.stats));
       }
       render();
     }
@@ -3769,6 +4103,7 @@ document.addEventListener("click", async (e) => {
       primaryPos: pl.preferredPositions?.[0] || "MED",
       secondaryPos: pl.preferredPositions?.[1] || "",
       stats: { ...sanitizeStats(pl.stats) },
+      gkStats: { ...cloneGkOrFallback(pl.gkStats, pl.stats) },
       statsLocked: pl.statsLocked === true,
       clearPhoto: false
     };
@@ -3896,6 +4231,7 @@ async function boot() {
       state.clubMembers = [];
       state.clubMembersLoaded = false;
       syncedOwnRosterSigs.clear();
+      state.cardModeByUid = {};
       state.consejoCases = [];
       state.onboardDraft = null;
       state.profileDraft = null;

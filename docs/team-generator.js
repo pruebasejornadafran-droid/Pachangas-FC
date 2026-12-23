@@ -1,5 +1,13 @@
 export const POSITIONS = ["POR", "DEF", "MED", "DEL"];
 
+export const OUTFIELD_STAT_KEYS = ["ritmo", "tiro", "pase", "regate", "defensa", "fisico"];
+export const GK_STAT_KEYS = ["estirada", "paradas", "saque", "reflejos", "velocidad", "posicionamiento"];
+
+export function hasPosition(positions, pos) {
+  const target = String(pos || "").toUpperCase();
+  return Array.isArray(positions) && positions.some((p) => String(p || "").toUpperCase() === target);
+}
+
 export function sanitizeStats(raw) {
   const s = raw || {};
   const clamp = (v) => {
@@ -17,10 +25,49 @@ export function sanitizeStats(raw) {
   };
 }
 
+export function hasGkStats(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  return GK_STAT_KEYS.every((k) => Number.isFinite(Number(raw[k])));
+}
+
+export function sanitizeGkStats(raw, fallbackVal = 60) {
+  const s = raw || {};
+  const fb = Number.isFinite(Number(fallbackVal)) ? Math.min(99, Math.max(1, Math.round(Number(fallbackVal)))) : 60;
+  const clamp = (v) => {
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n)) return fb;
+    return Math.min(99, Math.max(1, n));
+  };
+  return {
+    estirada: clamp(s.estirada),
+    paradas: clamp(s.paradas),
+    saque: clamp(s.saque),
+    reflejos: clamp(s.reflejos),
+    velocidad: clamp(s.velocidad),
+    posicionamiento: clamp(s.posicionamiento)
+  };
+}
+
 export function calculateOverall(stats) {
   const s = sanitizeStats(stats);
   const avg = (s.ritmo + s.tiro + s.pase + s.regate + s.defensa + s.fisico) / 6;
   return Math.min(99, Math.max(1, Math.round(avg)));
+}
+
+export function calculateGkOverall(gkStats) {
+  const s = sanitizeGkStats(gkStats);
+  const avg = (s.estirada + s.paradas + s.saque + s.reflejos + s.velocidad + s.posicionamiento) / 6;
+  return Math.min(99, Math.max(1, Math.round(avg)));
+}
+
+export function calculateEffectiveOverall(stats, gkStats, preferredPositions, forPosition = null) {
+  const posToCheck = String(
+    forPosition || (Array.isArray(preferredPositions) && preferredPositions[0]) || "MED"
+  ).toUpperCase();
+  if (posToCheck === "POR" && hasGkStats(gkStats)) {
+    return calculateGkOverall(gkStats);
+  }
+  return calculateOverall(stats);
 }
 
 function shuffled(arr) {
@@ -72,10 +119,13 @@ function pickBestPlayerForPosition(pool, position, balanceByRating) {
     isNatural = false;
   }
 
+  const slotRating = (att) =>
+    calculateEffectiveOverall(att.stats, att.gkStats, att.preferredPositions, posUpper);
+
   let chosen;
   if (balanceByRating) {
-    const maxRating = Math.max(...tier.map((a) => calculateOverall(a.stats)));
-    const top = tier.filter((a) => calculateOverall(a.stats) === maxRating);
+    const maxRating = Math.max(...tier.map(slotRating));
+    const top = tier.filter((a) => slotRating(a) === maxRating);
     chosen = top[Math.floor(Math.random() * top.length)];
   } else if (isNatural) {
     const minFlex = Math.min(...tier.map((a) => (a.preferredPositions || []).length || 1));
@@ -97,7 +147,7 @@ function pickBestPlayerForPosition(pool, position, balanceByRating) {
       : ["MED"],
     guest: Boolean(chosen.guest),
     naturalPosition: isNatural,
-    overall: calculateOverall(chosen.stats)
+    overall: slotRating(chosen)
   };
 }
 
