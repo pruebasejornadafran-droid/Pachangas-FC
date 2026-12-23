@@ -36,7 +36,84 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const MVP_OPEN_DELAY_MS = HOUR_MS;
 const MVP_CLOSE_DELAY_MS = 2 * HOUR_MS;
+const TIMEZONE = "Europe/Madrid";
+const WEEKDAY_MAP = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+const WEEKDAY_PLURAL = {
+  1: "Lunes",
+  2: "Martes",
+  3: "Miércoles",
+  4: "Jueves",
+  5: "Viernes",
+  6: "Sábados",
+  7: "Domingos"
+};
 const now = Date.now();
+
+function pad2(n) {
+  return String(Math.floor(Math.max(0, Number(n) || 0))).padStart(2, "0");
+}
+
+function getMadridParts(epochMs) {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  });
+  const map = {};
+  for (const part of fmt.formatToParts(new Date(epochMs))) {
+    map[part.type] = part.value;
+  }
+  const hour = Number(map.hour) === 24 ? 0 : Number(map.hour);
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    weekday: WEEKDAY_MAP[map.weekday] || 1,
+    hour,
+    minute: Number(map.minute)
+  };
+}
+
+function madridLocalToEpochMs(year, month, day, hour, minute) {
+  let guessUtc = Date.UTC(year, month - 1, day, hour, minute);
+  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute);
+  for (let i = 0; i < 2; i++) {
+    const loc = getMadridParts(guessUtc);
+    const locAsUtc = Date.UTC(loc.year, loc.month - 1, loc.day, loc.hour, loc.minute);
+    const offsetMs = locAsUtc - guessUtc;
+    guessUtc = targetAsUtc - offsetMs;
+  }
+  return guessUtc;
+}
+
+function getNextScheduledMatch(schedule) {
+  const targetDay = Math.min(7, Math.max(1, Number(schedule.dayOfWeek) || 1));
+  const hour = Math.min(23, Math.max(0, Number.isFinite(Number(schedule.hour)) ? Number(schedule.hour) : 22));
+  const minute = Math.min(59, Math.max(0, Number(schedule.minute) || 0));
+
+  const cur = getMadridParts(now);
+  const daysAhead = (targetDay - cur.weekday + 7) % 7;
+
+  const computeFor = (offsetDays) => {
+    const d = new Date(Date.UTC(cur.year, cur.month - 1, cur.day + offsetDays));
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    const epochMs = madridLocalToEpochMs(y, m, day, hour, minute);
+    return { epochMs, dateKey: `${y}-${pad2(m)}-${pad2(day)}` };
+  };
+
+  let next = computeFor(daysAhead);
+  if (next.epochMs <= now) {
+    next = computeFor(daysAhead + 7);
+  }
+  return next;
+}
 
 function extractStringMap(raw) {
   const out = {};
@@ -64,7 +141,7 @@ function formatDateEs(epochMs) {
   if (!epochMs) return "";
   try {
     return new Date(epochMs).toLocaleString("es-ES", {
-      timeZone: "Europe/Madrid",
+      timeZone: TIMEZONE,
       weekday: "short",
       day: "numeric",
       month: "short",
@@ -125,12 +202,104 @@ async function sendPushToUsers(uids, { title, body, type }) {
   return sent;
 }
 
-async function processClubsAndConsejo() {
+// 1. Crea partidos semanales recurrentes y sincroniza nuevos miembros en partidos activos
+async function processClubsScheduleAndSync() {
+  const clubsSnap = await db.collection("clubs").get();
+  let createdCount = 0;
+  let syncedConvs = 0;
+
+  for (const clubDoc of clubsSnap.docs) {
+    const club = clubDoc.data() || {};
+    const members = Array.from(new Set((Array.isArray(club.memberUids) ? club.memberUids : []).filter(Boolean)));
+    if (members.length === 0) continue;
+
+    // 1a. Sincroniza miembros recién llegados a convocatorias activas de la peña
+    const activeConvsSnap = await db
+      .collection("convocatorias")
+      .where("clubId", "==", clubDoc.id)
+      .get();
+
+    for (const cDoc of activeConvsSnap.docs) {
+      const c = cDoc.data() || {};
+      if (c.status === "COMPLETED") continue;
+      const cMembers = Array.isArray(c.memberUids) ? c.memberUids : [];
+      const missing = members.filter((uid) => !cMembers.includes(uid));
+      if (missing.length > 0) {
+        const merged = Array.from(new Set([...cMembers, ...members]));
+        await cDoc.ref.update({
+          memberUids: merged,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        const attSnap = await cDoc.ref.collection("attendees").get();
+        for (const aDoc of attSnap.docs) {
+          const aMembers = Array.isArray(aDoc.data()?.memberUids) ? aDoc.data().memberUids : [];
+          if (missing.some((uid) => !aMembers.includes(uid))) {
+            await aDoc.ref.update({
+              memberUids: Array.from(new Set([...aMembers, ...members])),
+              updatedAt: FieldValue.serverTimestamp()
+            });
+          }
+        }
+        syncedConvs++;
+      }
+    }
+
+    // 1b. Si la peña tiene horario recurrente activo, abre el partido X horas antes (por defecto 48 h)
+    if (club.scheduleEnabled !== true) continue;
+
+    const autoOpenHours = Math.min(168, Math.max(6, Number(club.autoOpenHoursBefore) || 48));
+    const dayOfWeek = Math.min(7, Math.max(1, Number(club.scheduleDayOfWeek) || 1));
+    const { epochMs, dateKey } = getNextScheduledMatch({
+      dayOfWeek,
+      hour: club.scheduleHour,
+      minute: club.scheduleMinute
+    });
+
+    if (epochMs <= now || epochMs - now > autoOpenHours * HOUR_MS) continue;
+
+    const convId = `${clubDoc.id}_${dateKey}`;
+    const convRef = db.collection("convocatorias").doc(convId);
+    const defaultTitle =
+      String(club.defaultTitle || "").trim() ||
+      `Partido de los ${WEEKDAY_PLURAL[dayOfWeek] || "Lunes"}`;
+
+    const created = await db.runTransaction(async (tx) => {
+      const existing = await tx.get(convRef);
+      if (existing.exists) return false;
+      tx.set(convRef, {
+        clubId: clubDoc.id,
+        ownerId: club.ownerId || members[0],
+        memberUids: members,
+        title: defaultTitle.slice(0, 80),
+        location: String(club.defaultLocation || "").trim().slice(0, 80),
+        matchDateEpochMs: epochMs,
+        minPlayers: Math.min(30, Math.max(2, Number(club.defaultMinPlayers) || 14)),
+        status: "OPEN",
+        attendeeIds: [],
+        autoGenerated: true,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      tx.update(clubDoc.ref, {
+        latestConvocatoriaId: convId,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      return true;
+    });
+
+    if (created) createdCount++;
+  }
+  return { createdCount, syncedConvs };
+}
+
+// 2. Avisos del Consejo del BAR
+async function processConsejoDelBar() {
   const clubsSnap = await db.collection("clubs").get();
   let sentCount = 0;
 
   for (const clubDoc of clubsSnap.docs) {
     const club = clubDoc.data() || {};
+    const clubLabel = club.name || "tu peña";
     const members = Array.isArray(club.memberUids) ? club.memberUids : [];
     const casesSnap = await clubDoc.ref
       .collection("consejo_del_bar")
@@ -147,7 +316,7 @@ async function processClubsAndConsejo() {
       }
       sentCount += await sendPushToUsers(members, {
         title: "🔨 ¡El Consejo del BAR ha sido convocado!",
-        body: `${c.offenderName || "Un jugador"} se ha puesto ${c.overall || "?"} de media. Entra a deliberar.`,
+        body: `${c.offenderName || "Un jugador"} (${clubLabel}) se ha puesto ${c.overall || "?"} de media. Entra a deliberar.`,
         type: "consejo"
       });
       await caseDoc.ref.update({ pushSent: true });
@@ -156,6 +325,7 @@ async function processClubsAndConsejo() {
   return sentCount;
 }
 
+// 3. Avisos de convocatorias, MVP (+1h), cierre (+2h) y ganador
 async function processConvocatorias() {
   const convSnap = await db.collection("convocatorias").get();
   let sentCount = 0;
@@ -169,8 +339,8 @@ async function processConvocatorias() {
     if (conv.status === "OPEN" && conv.pushConvocatoriaSent !== true) {
       if (startMs > now - DAY_MS) {
         sentCount += await sendPushToUsers(members, {
-          title: `⚽ Nueva convocatoria: ${title}`,
-          body: `${formatDateEs(startMs)} · Entra para confirmar tu asistencia.`,
+          title: `⚽ Convocatoria abierta: ${title}`,
+          body: `${formatDateEs(startMs)} · Entra para pulsar «¡Voy a jugar!»`,
           type: "convocatoria"
         });
       }
@@ -256,6 +426,9 @@ async function processConvocatorias() {
   return sentCount;
 }
 
-const consejoSent = await processClubsAndConsejo();
+const { createdCount, syncedConvs } = await processClubsScheduleAndSync();
+const consejoSent = await processConsejoDelBar();
 const convSent = await processConvocatorias();
-console.log(`Push enviados -> Consejo: ${consejoSent}, Partidos/MVP: ${convSent}`);
+console.log(
+  `Auto-partidos: ${createdCount}, Convs sincronizadas: ${syncedConvs}, Push -> Consejo: ${consejoSent}, Partidos/MVP: ${convSent}`
+);

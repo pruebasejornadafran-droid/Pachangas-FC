@@ -1,7 +1,7 @@
 importScripts("https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js");
 importScripts("https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js");
 
-const CACHE_NAME = "pachangas-fc-pwa-v3";
+const CACHE_NAME = "pachangas-fc-pwa-v5";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
@@ -14,7 +14,8 @@ const STATIC_ASSETS = [
   "./icons/icon-192.png",
   "./icons/icon-512.png",
   "./icons/apple-touch-icon.png",
-  "./assets/img_pitch_banner.jpg"
+  "./assets/img_pitch_banner.jpg",
+  "./schedule.js"
 ];
 
 // Pega aquí los mismos datos públicos que en docs/firebase-config.js
