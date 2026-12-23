@@ -164,7 +164,6 @@ async function processConvocatorias() {
     const startMs = Number(conv.matchDateEpochMs) || 0;
     const title = conv.title || "Partido de la peña";
 
-    // 1. Nueva convocatoria abierta
     if (conv.status === "OPEN" && conv.pushConvocatoriaSent !== true) {
       if (startMs > now - DAY_MS) {
         sentCount += await sendPushToUsers(members, {
@@ -188,7 +187,6 @@ async function processConvocatorias() {
       const eligibleIds = eligible.map((a) => a.userId);
       const votes = extractStringMap(conv.mvpVotes);
 
-      // 2. Recordatorio +1h para votar MVP (sin suplentes)
       if (
         conv.pushMvpVoteSent !== true &&
         now >= startMs + MVP_OPEN_DELAY_MS &&
@@ -205,7 +203,6 @@ async function processConvocatorias() {
         await convDoc.ref.update({ pushMvpVoteSent: true });
       }
 
-      // 3. Cierre automático si votaron todos o ya pasaron +2h
       const allVoted = eligibleIds.length > 0 && eligibleIds.every((uid) => Boolean(votes[uid]));
       const deadlineReached = now >= startMs + MVP_CLOSE_DELAY_MS;
       if (allVoted || deadlineReached) {
@@ -238,7 +235,6 @@ async function processConvocatorias() {
       }
     }
 
-    // 4. Anuncio del MVP ganador
     if (conv.mvpVotingClosed === true && conv.pushMvpWinnerSent !== true) {
       const winners = Array.isArray(conv.mvpWinnerNames) ? conv.mvpWinnerNames : [];
       if (winners.length > 0 && now <= startMs + 7 * DAY_MS) {
