@@ -86,15 +86,10 @@ let toastTimer = null;
 let consejoAudio = null;
 let consejoAudioMuted = false;
 let consejoAudioCaseKey = null;
-<<<<<<< HEAD
 let autoOpenInFlight = false;
 const attemptedAutoOpenKeys = new Set();
 const syncedOwnRosterSigs = new Map();
 let subscribedMembersClubId = null;
-=======
-let autoOpenInFlight = false;
-const attemptedAutoOpenKeys = new Set();
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 
 const unsubs = {
   profile: null,
@@ -371,7 +366,6 @@ function computeMvpRanking(clubId = getActiveClub()?.id) {
     .sort((a, b) => b.mvpCount - a.mvpCount || a.displayName.localeCompare(b.displayName, "es"));
 }
 
-<<<<<<< HEAD
 function selectClub(clubId, switchToPartidos = false) {
   if (!clubId || !state.clubs.some((c) => c.id === clubId)) return;
   state.selectedClubId = clubId;
@@ -388,22 +382,6 @@ function selectClub(clubId, switchToPartidos = false) {
   render();
 }
 
-=======
-function selectClub(clubId, switchToPartidos = false) {
-  if (!clubId || !state.clubs.some((c) => c.id === clubId)) return;
-  state.selectedClubId = clubId;
-  localStorage.setItem(SELECTED_CLUB_KEY, clubId);
-  const nextConvId = pickBestConvIdForClub(clubId);
-  if (nextConvId !== state.selectedConvId) {
-    state.selectedConvId = nextConvId;
-    subscribeAttendees(nextConvId);
-  }
-  if (switchToPartidos) state.tab = "partidos";
-  maybeEnsureScheduledMatch();
-  render();
-}
-
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 function getActiveConsejoCase() {
   if (!state.user || state.clubs.length === 0) return null;
   const uid = state.user.uid;
@@ -508,7 +486,6 @@ function clearSubs() {
   unsubs.consejos = [];
 }
 
-<<<<<<< HEAD
 function normalizeClubMember(docSnap) {
   const d = docSnap.data() || {};
   return {
@@ -605,8 +582,6 @@ async function maybeSyncOwnRosterInActiveClubs() {
   }
 }
 
-=======
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 function subscribeAttendees(convId) {
   if (typeof unsubs.attendees === "function") {
     try { unsubs.attendees(); } catch {}
@@ -798,7 +773,6 @@ function subscribeUserData(user) {
         }))
         .sort((a, b) => (a.name || "").localeCompare(b.name || "", "es"));
       state.clubsLoaded = true;
-<<<<<<< HEAD
 
       if (state.clubs.length > 0 && !state.clubs.some((c) => c.id === state.selectedClubId)) {
         state.selectedClubId = state.clubs[0].id;
@@ -824,35 +798,9 @@ function subscribeUserData(user) {
           }
         }
       }
-=======
-
-      if (state.clubs.length > 0 && !state.clubs.some((c) => c.id === state.selectedClubId)) {
-        state.selectedClubId = state.clubs[0].id;
-        localStorage.setItem(SELECTED_CLUB_KEY, state.selectedClubId);
-      } else if (state.clubs.length === 0) {
-        state.selectedClubId = null;
-        localStorage.removeItem(SELECTED_CLUB_KEY);
-      }
-
-      const activeClub = getActiveClub();
-      if (activeClub && state.convsLoaded) {
-        const clubList = getClubConvocatorias(activeClub.id);
-        if (!clubList.some((c) => c.id === state.selectedConvId)) {
-          const nextId = pickBestConvIdForClub(activeClub.id);
-          if (nextId !== state.selectedConvId) {
-            state.selectedConvId = nextId;
-            subscribeAttendees(nextId);
-          }
-        }
-      }
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
       subscribeConsejos();
-<<<<<<< HEAD
       maybeEnsureScheduledMatch();
       maybeSyncOwnRosterInActiveClubs();
-=======
-      maybeEnsureScheduledMatch();
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
       render();
     },
     (err) => {
@@ -1157,16 +1105,10 @@ async function createClubWithSchedule(draft) {
     await syncMemberRosterAcrossClubs(uid, [code], rosterPayload);
     syncedOwnRosterSigs.set(`${code}_${uid}`, JSON.stringify(rosterPayload));
   }
-<<<<<<< HEAD
   state.selectedClubId = code;
   localStorage.setItem(SELECTED_CLUB_KEY, code);
   subscribeClubMembers(code);
   attemptedAutoOpenKeys.clear();
-=======
-  state.selectedClubId = code;
-  localStorage.setItem(SELECTED_CLUB_KEY, code);
-  attemptedAutoOpenKeys.clear();
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
   return code;
 }
 
@@ -1220,18 +1162,12 @@ async function joinClubByCode(rawCode) {
       console.warn("syncMemberToConvocatoria:", e);
     }
   }
-<<<<<<< HEAD
   state.selectedClubId = code;
   localStorage.setItem(SELECTED_CLUB_KEY, code);
   subscribeClubMembers(code);
-=======
-  state.selectedClubId = code;
-  localStorage.setItem(SELECTED_CLUB_KEY, code);
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
   return club.name || code;
 }
 
-<<<<<<< HEAD
 async function leaveClub(club) {
   const uid = state.user.uid;
   if (club.ownerId === uid) {
@@ -1255,25 +1191,6 @@ async function leaveClub(club) {
   }
 }
 
-=======
-async function leaveClub(club) {
-  const uid = state.user.uid;
-  if (club.ownerId === uid) {
-    throw new Error("Como creador de la peña no puedes salir de ella.");
-  }
-  await updateDoc(doc(db, "clubs", club.id), {
-    memberUids: arrayRemove(uid),
-    updatedAt: serverTimestamp()
-  });
-  if (state.selectedClubId === club.id) {
-    const rest = state.clubs.filter((c) => c.id !== club.id);
-    state.selectedClubId = rest[0]?.id || null;
-    if (state.selectedClubId) localStorage.setItem(SELECTED_CLUB_KEY, state.selectedClubId);
-    else localStorage.removeItem(SELECTED_CLUB_KEY);
-  }
-}
-
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 async function syncMemberToConvocatoria(convId, uid) {
   const convRef = doc(db, "convocatorias", convId);
   const snap = await getDoc(convRef);
@@ -2069,11 +1986,7 @@ function renderMvpRankingCard(club) {
                 const isMe = entry.userId === state.user?.uid;
                 return `
                 ${idx > 0 ? `<div class="divider"></div>` : ""}
-<<<<<<< HEAD
                 <div class="row-between player-tap" role="button" tabindex="0" style="padding:4px 2px;" data-action="open-player-card" data-source="roster" data-player-id="${esc(entry.userId)}" data-slot-name="${esc(entry.displayName)}" data-slot-guest="0">
-=======
-                <div class="row-between player-tap" role="button" tabindex="0" style="padding:4px 2px;" data-action="open-player-card" data-player-id="${esc(entry.userId)}" data-slot-name="${esc(entry.displayName)}" data-slot-guest="0">
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
                   <div class="row flex-1" style="gap:8px;min-width:0;">
                     <span class="title-sm">${medal}</span>
                     <span class="truncate" style="font-weight:${idx === 0 || isMe ? "800" : "600"};">${esc(entry.displayName)}${isMe ? " (Tú)" : ""}</span>
@@ -2202,7 +2115,6 @@ function renderPartidosTab() {
       ${renderIosInstallBanner()}
 
       ${
-<<<<<<< HEAD
         state.clubs.length > 1
           ? `<div class="chips-row">
               ${state.clubs
@@ -2221,26 +2133,6 @@ function renderPartidosTab() {
             <div class="row-wrap" style="gap:6px;margin-top:2px;">
               <span class="code-chip">${esc(club.inviteCode)}</span>
               <button type="button" class="inline-link-btn" data-action="go-tab" data-tab="plantilla">👥 ${club.memberUids.length} miembros · Ver plantilla</button>
-=======
-        state.clubs.length > 1
-          ? `<div class="chips-row">
-              ${state.clubs
-                .map(
-                  (c) => `<button class="club-pill-btn${c.id === club.id ? " active" : ""}" data-action="select-club" data-club-id="${esc(c.id)}">${esc(c.name)}</button>`
-                )
-                .join("")}
-            </div>`
-          : ""
-      }
-
-      <div class="card card-compact club-switcher-card">
-        <div class="row-between">
-          <div class="col flex-1">
-            <div class="title-md truncate">${esc(club.name)}</div>
-            <div class="row-wrap" style="gap:6px;margin-top:2px;">
-              <span class="code-chip">${esc(club.inviteCode)}</span>
-              <span class="text-xs">${club.memberUids.length} miembros</span>
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
             </div>
           </div>
           <div class="icon-btn-group">
@@ -2761,7 +2653,6 @@ function renderPerfilTab() {
       </div>
 
       <div class="card">
-<<<<<<< HEAD
         <div class="row-between">
           <h2 class="title-md">Mis peñas (${state.clubs.length})</h2>
           <button class="btn btn-sm btn-primary-soft" data-action="open-create-club">+ Crear</button>
@@ -2801,46 +2692,6 @@ function renderPerfilTab() {
       </div>
 
       <div class="card">
-=======
-        <div class="row-between">
-          <h2 class="title-md">Mis peñas (${state.clubs.length})</h2>
-          <button class="btn btn-sm btn-primary-soft" data-action="open-create-club">+ Crear</button>
-        </div>
-        <p class="text-xs">El código sirve solo para entrar una vez a la peña. Los partidos se abren solos según el horario de cada grupo.</p>
-        ${state.clubs
-          .map((c) => {
-            const isSelected = c.id === activeClub?.id;
-            const isOwner = c.ownerId === state.user.uid;
-            const canEdit = canManageClub(c);
-            return `
-          <div class="sub-surface col" style="gap:8px;${isSelected ? "outline:1.5px solid var(--emerald);" : ""}">
-            <div class="row-between">
-              <div class="col flex-1">
-                <span class="title-sm truncate">${esc(c.name)}${isSelected ? " · Activa" : ""}</span>
-                <span class="text-xs">${esc(formatScheduleSummary(c))}</span>
-                <div class="row-wrap" style="gap:6px;margin-top:2px;">
-                  <span class="code-chip">${esc(c.inviteCode)}</span>
-                  <span class="text-xs">${c.memberUids.length} miembros</span>
-                </div>
-              </div>
-            </div>
-            <div class="club-card-actions">
-              ${!isSelected ? `<button class="btn btn-sm btn-primary" data-action="select-club-go" data-club-id="${esc(c.id)}">Abrir</button>` : ""}
-              <button class="btn btn-sm btn-outline" data-action="copy-code" data-code="${esc(c.inviteCode)}">Copiar código</button>
-              ${canEdit ? `<button class="btn btn-sm btn-outline" data-action="open-schedule-modal" data-club-id="${esc(c.id)}">⚙️ Horario</button>` : ""}
-              ${!isOwner ? `<button class="btn btn-sm btn-danger-outline" data-action="leave-club" data-club-id="${esc(c.id)}" ${state.busy ? "disabled" : ""}>Salir</button>` : ""}
-            </div>
-          </div>`;
-          })
-          .join("")}
-        <div class="row" style="gap:8px;">
-          <input id="profile-join-code" class="input flex-1" placeholder="Unirse (PFC-XXXX o LUNES-XXXX)" style="text-transform:uppercase;height:44px;" />
-          <button class="btn btn-sm btn-primary" style="height:44px;" data-action="profile-join-club" ${state.busy ? "disabled" : ""}>Unirme</button>
-        </div>
-      </div>
-
-      <div class="card">
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
         <h2 class="title-md">Editar ficha de jugador</h2>
         <div class="row">
           ${avatarHtml(d.displayName || p.displayName, d.avatarBase64, d.photoUrl, 48)}
@@ -3036,7 +2887,6 @@ function renderConsejoOverlay(activeCase) {
   `;
 }
 
-<<<<<<< HEAD
 // ---------- Modals ----------
 
 function buildPlayerCardModal(btn) {
@@ -3102,65 +2952,6 @@ function buildPlayerCardModal(btn) {
   };
 }
 
-=======
-// ---------- Modals ----------
-
-function buildPlayerCardModal(btn) {
-  const lookupId = btn.dataset.playerId || "";
-  const att = state.attendees.find(
-    (a) => a.id === lookupId || (!a.guest && a.userId && a.userId === lookupId)
-  );
-  const adminPl = state.isAdmin
-    ? state.allPlayers.find((p) => p.id === lookupId || p.id === att?.userId)
-    : null;
-  const selfProfile = !att?.guest && (lookupId === state.user?.uid || att?.userId === state.user?.uid)
-    ? state.profile
-    : null;
-
-  const isGuest = att ? att.guest : btn.dataset.slotGuest === "1";
-  const displayName = att?.displayName || adminPl?.displayName || selfProfile?.displayName || btn.dataset.slotName || "Jugador";
-  const positions = att?.preferredPositions?.length
-    ? att.preferredPositions
-    : adminPl?.preferredPositions?.length
-    ? adminPl.preferredPositions
-    : selfProfile?.preferredPositions?.length
-    ? selfProfile.preferredPositions
-    : [btn.dataset.slotPos || "MED"];
-  const avatarBase64 = att?.avatarBase64 || adminPl?.avatarBase64 || selfProfile?.avatarBase64 || "";
-  const photoUrl = att?.photoUrl || adminPl?.photoUrl || selfProfile?.photoUrl || "";
-  const stats = att?.stats
-    ? sanitizeStats(att.stats)
-    : adminPl?.stats
-    ? sanitizeStats(adminPl.stats)
-    : selfProfile?.stats
-    ? sanitizeStats(selfProfile.stats)
-    : null;
-  const overall = stats ? calculateOverall(stats) : Number(btn.dataset.slotOvr) || 60;
-  const statsLocked = Boolean(adminPl?.statsLocked || selfProfile?.statsLocked);
-  const realUid = isGuest ? "" : att?.userId || adminPl?.id || selfProfile?.userId || lookupId;
-  const mvpEntry = realUid ? computeMvpRanking().find((r) => r.userId === realUid) : null;
-  const conv = getSelectedConv();
-  const isCompleted = conv?.status === "COMPLETED";
-
-  return {
-    type: "player-card",
-    attId: att?.id || "",
-    adminTargetUid: !isGuest && state.isAdmin && adminPl ? adminPl.id : "",
-    displayName,
-    positions,
-    avatarBase64,
-    photoUrl,
-    stats,
-    overall,
-    isGuest,
-    canEditGuest: Boolean(isGuest && att && !isCompleted),
-    statsLocked,
-    mvpCount: mvpEntry ? mvpEntry.mvpCount : 0,
-    isMe: !isGuest && realUid === state.user?.uid
-  };
-}
-
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
 function renderModal() {
   const m = state.modal;
   if (!m) {
@@ -3174,7 +2965,6 @@ function renderModal() {
     $modalRoot.innerHTML = `
       <div class="modal-backdrop" data-action="modal-backdrop">
         <div class="modal-sheet">
-<<<<<<< HEAD
           <div class="player-card-header">
             ${avatarHtml(m.displayName, m.avatarBase64, m.photoUrl, 66, m.isGuest ? "avatar-guest" : "avatar-reg")}
             <div class="col flex-1">
@@ -3231,61 +3021,6 @@ function renderModal() {
         <div class="modal-sheet">
           <h2 class="title-lg">${isCreate ? "Nueva peña" : "Horario semanal de la peña"}</h2>
           <p class="text-muted">${isCreate ? "Generaremos un código permanente para que tus colegas entren una sola vez." : "Cambia cuándo se juega y cuántas horas antes se abre solo el partido."}</p>
-=======
-          <div class="player-card-header">
-            ${avatarHtml(m.displayName, m.avatarBase64, m.photoUrl, 66, m.isGuest ? "avatar-guest" : "avatar-reg")}
-            <div class="col flex-1">
-              <div class="row-wrap" style="gap:6px;">
-                <h2 class="title-lg truncate">${esc(m.displayName)}${m.isMe ? " (Tú)" : ""}</h2>
-                <span class="ovr-badge ${ovrBadgeClass(m.overall)}">${m.overall}</span>
-              </div>
-              <div class="row-wrap" style="gap:6px;">
-                ${posBadgeHtml(m.positions[0])}
-                ${m.positions[1] ? `<span class="text-xs">2ª: ${esc(m.positions[1])}</span>` : ""}
-                ${m.isGuest ? `<span class="pill-guest">Suplente</span>` : ""}
-                ${m.statsLocked ? `<span class="pill-lock">🔒 Notas fijadas</span>` : ""}
-                ${m.mvpCount > 0 ? `<span class="ovr-badge ovr-gold">🏆 ${m.mvpCount}</span>` : ""}
-              </div>
-            </div>
-          </div>
-
-          ${
-            m.stats
-              ? `<div class="stat-bars">
-                  ${STAT_META.map(([k, short, label]) => {
-                    const v = m.stats[k];
-                    return `
-                    <div class="stat-bar-row">
-                      <span class="stat-bar-label" title="${label}">${short}</span>
-                      <div class="stat-bar-track"><div class="stat-bar-fill ${statBarClass(v)}" style="width:${Math.max(4, v)}%"></div></div>
-                      <span class="stat-bar-val">${v}</span>
-                    </div>`;
-                  }).join("")}
-                </div>`
-              : `<div class="sub-surface"><p class="text-muted">Media registrada en este partido: <strong>${m.overall}</strong>. El desglose de atributos no está disponible si no hay datos de asistencia cargados.</p></div>`
-          }
-
-          <div class="btn-pair-equal">
-            ${
-              m.adminTargetUid
-                ? `<button class="btn btn-primary-soft" data-action="admin-edit-player" data-id="${esc(m.adminTargetUid)}">✏️ Editar (Admin)</button>`
-                : m.canEditGuest
-                ? `<button class="btn btn-primary-soft" data-action="edit-guest" data-id="${esc(m.attId)}">✏️ Editar suplente</button>`
-                : `<button class="btn btn-outline" style="visibility:hidden;" aria-hidden="true">.</button>`
-            }
-            <button class="btn btn-outline" data-action="close-modal">Cerrar</button>
-          </div>
-        </div>
-      </div>
-    `;
-  } else if (m.type === "club-schedule" || m.type === "create-club") {
-    const isCreate = m.type === "create-club";
-    $modalRoot.innerHTML = `
-      <div class="modal-backdrop" data-action="modal-backdrop">
-        <div class="modal-sheet">
-          <h2 class="title-lg">${isCreate ? "Nueva peña" : "Horario semanal de la peña"}</h2>
-          <p class="text-muted">${isCreate ? "Generaremos un código permanente para que tus colegas entren una sola vez." : "Cambia cuándo se juega y cuántas horas antes se abre solo el partido."}</p>
->>>>>>> 93ee49d4ccfe92455989ce793d228ca246ec7a32
           <div class="field">
             <label for="sched-name">Nombre de la peña</label>
             <input id="sched-name" class="input" maxlength="50" placeholder="Ej. Pachangas de los Jueves" value="${esc(m.name)}" />
