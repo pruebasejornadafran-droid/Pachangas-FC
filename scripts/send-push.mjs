@@ -124,6 +124,40 @@ function extractStringMap(raw) {
   return out;
 }
 
+const NERF_NONE_VALUE = "__NONE__";
+const NERF_MIN_VOTES = 2;
+const DEFAULT_NERF_PENALTY = 2;
+
+function computeNerfOutcome(votes, nameLookup) {
+  const counts = {};
+  for (const target of Object.values(votes || {})) {
+    if (!target || target === NERF_NONE_VALUE) continue;
+    counts[target] = (counts[target] || 0) + 1;
+  }
+  const entries = Object.entries(counts);
+  if (entries.length === 0) return { targetIds: [], targetNames: [] };
+  const maxVotes = Math.max(...entries.map(([, c]) => c));
+  if (maxVotes < NERF_MIN_VOTES) return { targetIds: [], targetNames: [] };
+  const tied = entries.filter(([, c]) => c === maxVotes).map(([id]) => id);
+  if (tied.length > 1) return { targetIds: [], targetNames: [] };
+  const winnerId = tied[0];
+  return {
+    targetIds: [winnerId],
+    targetNames: [nameLookup[winnerId] || "Jugador"]
+  };
+}
+
+function applyPenaltyToMap(raw, pts, keys) {
+  const src = raw || {};
+  const out = {};
+  for (const k of keys) {
+    const n = Math.round(Number(src[k]));
+    const base = Number.isFinite(n) ? n : 60;
+    out[k] = Math.min(99, Math.max(1, base - pts));
+  }
+  return out;
+}
+
 function computeWinners(votes, nameLookup) {
   const vals = Object.values(votes);
   if (vals.length === 0) return { winnerIds: [], winnerNames: [] };
@@ -448,13 +482,21 @@ async function processConsejoDelBar() {
   return sentCount;
 }
 
-// 3. Avisos de convocatorias, MVP (+1h), cierre (+2h) y ganador
+// 3. Avisos de convocatorias, MVP (+1h), bajada de media opcional, cierre (+2h) y ganador
 async function processConvocatorias() {
+  const clubsSnap = await db.collection("clubs").get();
+  const clubById = new Map();
+  for (const cd of clubsSnap.docs) clubById.set(cd.id, cd.data() || {});
+
   const convSnap = await db.collection("convocatorias").get();
   let sentCount = 0;
+  let nerfAppliedCount = 0;
 
   for (const convDoc of convSnap.docs) {
     let conv = convDoc.data() || {};
+    const club = clubById.get(conv.clubId) || {};
+    const nerfEnabled = club.nerfVotingEnabled === true;
+    const clubNerfPts = Math.min(5, Math.max(1, Math.round(Number(club.nerfPenaltyPoints) || DEFAULT_NERF_PENALTY)));
     const members = Array.isArray(conv.memberUids) ? conv.memberUids : [];
     const startMs = Number(conv.matchDateEpochMs) || 0;
     const title = conv.title || "Partido de la peña";
@@ -545,14 +587,154 @@ async function processConvocatorias() {
       }
       await convDoc.ref.update({ pushMvpWinnerSent: true });
     }
+
+    // 3b. Votación opcional para bajar media (solo si el admin la activó en la peña)
+    if (nerfEnabled && !conv.nerfVotingClosed && now >= startMs + MVP_OPEN_DELAY_MS) {
+      const attSnap = await convDoc.ref.collection("attendees").get();
+      const eligible = attSnap.docs
+        .map((d) => d.data() || {})
+        .filter((a) => !a.guest && a.userId && a.attendanceStatus === "CONFIRMED");
+      const eligibleIds = eligible.map((a) => a.userId);
+      const nVotes = extractStringMap(conv.nerfVotes);
+
+      if (
+        conv.pushNerfVoteSent !== true &&
+        now >= startMs + MVP_OPEN_DELAY_MS &&
+        now < startMs + MVP_CLOSE_DELAY_MS
+      ) {
+        const pendingVoters = eligibleIds.filter((uid) => !nVotes[uid]);
+        if (pendingVoters.length > 0) {
+          sentCount += await sendPushToUsers(pendingVoters, {
+            title: `📉 Votación de bajada de media (-${clubNerfPts} pts)`,
+            body: `${title} · ¿Alguien se ha inflado la media? (tienes 1 hora o pulsa «Nadie»).`,
+            type: "nerf_vote"
+          });
+        }
+        await convDoc.ref.update({ pushNerfVoteSent: true });
+      }
+
+      const allVotedNerf = eligibleIds.length > 0 && eligibleIds.every((uid) => Boolean(nVotes[uid]));
+      const deadlineReachedNerf = now >= startMs + MVP_CLOSE_DELAY_MS;
+      if (allVotedNerf || deadlineReachedNerf) {
+        const lookup = {};
+        for (const slot of [...(conv.teamA || []), ...(conv.teamB || [])]) {
+          if (!slot.guest && slot.playerId && slot.displayName) lookup[slot.playerId] = slot.displayName;
+        }
+        for (const a of eligible) {
+          if (a.userId && a.displayName) lookup[a.userId] = a.displayName;
+        }
+        const closedNerfNow = await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(convDoc.ref);
+          const fd = fresh.data() || {};
+          if (fd.nerfVotingClosed === true) return false;
+          const freshVotes = extractStringMap(fd.nerfVotes);
+          const allNow = eligibleIds.length > 0 && eligibleIds.every((uid) => Boolean(freshVotes[uid]));
+          if (!allNow && now < startMs + MVP_CLOSE_DELAY_MS) return false;
+          const outcome = computeNerfOutcome(freshVotes, lookup);
+          tx.update(convDoc.ref, {
+            nerfTargetIds: outcome.targetIds,
+            nerfTargetNames: outcome.targetNames,
+            nerfVotingClosed: true,
+            nerfPenaltyPoints: clubNerfPts,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return true;
+        });
+        if (closedNerfNow) {
+          conv = (await convDoc.ref.get()).data() || conv;
+        }
+      }
+    }
+
+    // 3c. Aplicar bajada de media de forma atómica (nunca se aplica dos veces)
+    if (conv.nerfVotingClosed === true && conv.nerfPenaltyApplied !== true) {
+      const applied = await db.runTransaction(async (tx) => {
+        const freshConv = await tx.get(convDoc.ref);
+        const fd = freshConv.data() || {};
+        if (fd.nerfVotingClosed !== true || fd.nerfPenaltyApplied === true) return null;
+        const targets = Array.isArray(fd.nerfTargetIds) ? fd.nerfTargetIds.filter(Boolean) : [];
+        const pts = Math.min(5, Math.max(1, Math.round(Number(fd.nerfPenaltyPoints || clubNerfPts) || DEFAULT_NERF_PENALTY)));
+        if (targets.length !== 1) {
+          tx.update(convDoc.ref, {
+            nerfPenaltyApplied: true,
+            nerfPenaltyPoints: pts,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return null;
+        }
+        const targetUid = targets[0];
+        const pRef = db.collection("players").doc(targetUid);
+        const pSnap = await tx.get(pRef);
+        if (!pSnap.exists) {
+          tx.update(convDoc.ref, {
+            nerfPenaltyApplied: true,
+            nerfPenaltyPoints: pts,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return null;
+        }
+        const pData = pSnap.data() || {};
+        const newStats = applyPenaltyToMap(pData.stats, pts, ["ritmo", "tiro", "pase", "regate", "defensa", "fisico"]);
+        const playerUpdate = { stats: newStats, updatedAt: FieldValue.serverTimestamp() };
+        let newGkStats = null;
+        if (hasGkStatsForRoster(pData.gkStats)) {
+          newGkStats = applyPenaltyToMap(pData.gkStats, pts, GK_KEYS);
+          playerUpdate.gkStats = newGkStats;
+        }
+        tx.update(pRef, playerUpdate);
+        tx.update(convDoc.ref, {
+          nerfPenaltyApplied: true,
+          nerfPenaltyPoints: pts,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        return {
+          targetUid,
+          targetName: pData.displayName || (Array.isArray(fd.nerfTargetNames) && fd.nerfTargetNames[0]) || "Jugador",
+          pts,
+          newStats,
+          newGkStats
+        };
+      });
+
+      if (applied) {
+        nerfAppliedCount++;
+        // Sincronizar también convocatorias activas del jugador afectado
+        try {
+          const activeSnap = await db
+            .collection("convocatorias")
+            .where("attendeeIds", "array-contains", applied.targetUid)
+            .get();
+          for (const cdoc of activeSnap.docs) {
+            if (cdoc.data()?.status === "COMPLETED") continue;
+            const attRef = cdoc.ref.collection("attendees").doc(applied.targetUid);
+            const asnap = await attRef.get();
+            if (asnap.exists) {
+              const au = { stats: applied.newStats, updatedAt: FieldValue.serverTimestamp() };
+              if (applied.newGkStats) au.gkStats = applied.newGkStats;
+              await attRef.update(au);
+            }
+          }
+        } catch (err) {
+          console.warn("sync nerf active attendees:", err);
+        }
+
+        if (now <= startMs + 7 * DAY_MS) {
+          sentCount += await sendPushToUsers(members, {
+            title: "📉 ¡Sentencia de la peña!",
+            body: `${applied.targetName} baja -${applied.pts} pts en su ficha (${title}).`,
+            type: "nerf_applied"
+          });
+        }
+      }
+    }
   }
-  return sentCount;
+  return { sentCount, nerfAppliedCount };
 }
 
-const rosterSynced = await syncClubMembersRoster();
 const { createdCount, syncedConvs } = await processClubsScheduleAndSync();
 const consejoSent = await processConsejoDelBar();
-const convSent = await processConvocatorias();
+const { sentCount: convSent, nerfAppliedCount } = await processConvocatorias();
+const rosterSynced = await syncClubMembersRoster();
 console.log(
-  `Plantillas sincronizadas: ${rosterSynced}, Auto-partidos: ${createdCount}, Convs sincronizadas: ${syncedConvs}, Push -> Consejo: ${consejoSent}, Partidos/MVP: ${convSent}`
+  `Auto-partidos: ${createdCount}, Convs sincronizadas: ${syncedConvs}, Bajadas aplicadas: ${nerfAppliedCount}, Plantillas sincronizadas: ${rosterSynced}, Push -> Consejo: ${consejoSent}, Partidos/MVP/Bajada: ${convSent}`
 );

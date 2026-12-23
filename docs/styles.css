@@ -1878,3 +1878,19 @@ button.pitch-player:active {
 .fut-mode-btn:disabled {
   opacity: 0.4;
 }
+
+
+/* Votación de bajada de media (opcional por peña) */
+.card-nerf {
+  border: 1.5px solid rgba(220, 38, 38, 0.45);
+}
+
+.schedule-badge.nerf {
+  background: var(--error-container);
+  color: var(--on-error-container);
+}
+
+.radio-nerf.selected {
+  background: rgba(220, 38, 38, 0.14);
+  border-color: var(--red);
+}
