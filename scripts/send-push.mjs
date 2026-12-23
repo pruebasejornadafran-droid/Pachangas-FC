@@ -1,4 +1,6 @@
-import admin from "firebase-admin";
+import { initializeApp, cert } from "firebase-admin/app";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { getMessaging } from "firebase-admin/messaging";
 
 const rawCreds = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 const rawUrl = (process.env.PWA_URL || "").trim();
@@ -23,12 +25,12 @@ try {
 const pwaUrl = rawUrl.endsWith("/") ? rawUrl : `${rawUrl}/`;
 const iconUrl = new URL("icons/icon-192.png", pwaUrl).toString();
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount)
+initializeApp({
+  credential: cert(serviceAccount)
 });
 
-const db = admin.firestore();
-const messaging = admin.messaging();
+const db = getFirestore();
+const messaging = getMessaging();
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -225,7 +227,7 @@ async function processConvocatorias() {
             mvpWinnerIds: winnerIds,
             mvpWinnerNames: winnerNames,
             mvpVotingClosed: true,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            updatedAt: FieldValue.serverTimestamp()
           });
           return true;
         });
